@@ -50,6 +50,40 @@ equal it bit for bit (else the dataset was made with another mapping: refused).
   0-10 % background images") caps the share of empty units in **train**,
   sampled with ``--seed``; val and test keep every unit.
 
+**Label rules for the first training (owner's decisions 2026-11-29/30; all off
+by default, each recorded in the manifest's ``rules`` only when given).** They
+read the box JSON of ``core/sim_labels.py`` (``ground_m``, ``truncated_top`` /
+``truncated_bottom``, ``rows``, ``object_id``, ``side``). A box they drop loses
+its label; the tile is kept (as for rule B + (i)); the box still marks its rows
+as "not background" for the visibility measure of the other boxes. Counted per
+picture box in ``counts``.
+
+- ``--min-ground-range-m X``: a box with ``ground_m < X`` (negative included:
+  the object across the track) is dropped (``dropped_near_range``). Owner: 5.0
+  (the simulator's validated ground range starts at 5 m).
+- ``--min-truncated-fraction F --min-truncated-rows N``: a box cut by the
+  picture's top or bottom edge is kept only if ``rows >= N`` and ``rows >= F x``
+  the largest ``rows`` of the same object on the same side in the same pass
+  (same dataset, boxes whose row times lie less than ``SAME_PASS_S`` = 10 s
+  apart; consecutive pictures overlap 50 % along track, so the whole object is
+  normally in a neighbour). Else dropped (``dropped_truncated``). A pass with
+  no untruncated box keeps the rule on N only (``truncated_no_whole_box``).
+  Owner: F = 0.4, N = 8.
+- ``--exclude-pictures FILE`` (CSV ``dataset,picture,reason``: the dataset's
+  folder name and the picture's stem): listed pictures are left out entirely,
+  also from the pass reference; counted by reason (``exclusions``).
+
+**Declared level offset (``--level-offset-db``, owner 2026-11-30: -2.0 for
+simulated data).** Without the option every dataset's own detector input is
+tiled, as before (datasets of different offsets are refused). With it, the
+stored picture is first checked bit for bit against ``fixed_gray`` *with the
+offset the dataset was made with* (its manifest's
+``detector_input.params.level_offset_db``, absent = 0.0), then re-mapped from
+the raw dB with the requested offset. Refused rather than guessed: an
+``identity`` dataset or one without ``detector_input``, ``--no-verify`` with a
+re-map, sources of different mapping files. A non-zero offset is stated in the
+manifest's ``detector_input`` and in every tile sidecar; at 0.0 neither changes.
+
 **Classes.** Every dataset defines its own classes from 0 (the object types of its
 world, ``sim_labels.classes_for``), so ids differ between datasets and only the name
 is stable. This tool joins datasets **by name**: the tile dataset's class list is the
@@ -98,8 +132,19 @@ MANIFEST_SCHEMA = "blueboat_perception/tile_dataset_manifest/1"
 SIDECAR_SCHEMA = "blueboat_perception/tile_sidecar/1"
 SPLITS = ("train", "val", "test")
 #: AcquisitionMeta fields that stay true for a tile (no across-track geometry)
+#: Options added 2026-11-30: left out of the manifest's ``config`` when not given,
+#: so a run without them writes the manifest it wrote before.
+NEW_OPTIONS = ("min_ground_range_m", "min_truncated_fraction", "min_truncated_rows",
+               "exclude_pictures", "level_offset_db")
+#: Working state kept on the namespace, never configuration.
+RUNTIME_KEYS = ("exclusions", "exclusions_matched", "detector_input_block")
 TILE_META_FIELDS = ("intensity_mapping", "log_range_db", "altitude_m", "res_along_m",
                     "speed_mps", "heading_deg", "depth_m", "prf_hz", "timestamp")
+
+
+#: Two boxes of one object and side lie in the same pass when their row times are
+#: less than this apart (owner, 2026-11-30).
+SAME_PASS_S = 10.0
 
 
 class DatasetRefused(RuntimeError):
@@ -218,19 +263,175 @@ def picture(ds: Path, stem: str, manifest: dict):
     return img, gray, valid, sidecar
 
 
+def dataset_level_offset(manifest: dict) -> Optional[float]:
+    """The level offset a ``fixed_gray`` dataset was made with (absent = 0.0), or
+    None when its detector input is not ``fixed_gray`` (or not stated)."""
+    di = manifest.get("detector_input") or {}
+    if di.get("name") != "fixed_gray":
+        return None
+    return float((di.get("params") or {}).get("level_offset_db", 0.0) or 0.0)
+
+
+def fixed_gray_of(manifest: dict, level_offset_db: float):
+    """``fixed_gray`` with the dataset's mapping and mask and the given offset."""
+    p = (manifest.get("detector_input") or {}).get("params") or {}
+    return make_preprocessor("fixed_gray", mapping=p.get("mapping", "fixed_gray_v1"),
+                             near_range_mask_m=float(p.get("near_range_mask_m", 0.0)),
+                             level_offset_db=float(level_offset_db))
+
+
+def plan_levels(sources, a) -> Optional[Dict[str, Any]]:
+    """Sets each source's ``remap`` offset (None = tile the stored picture) and
+    ``level_offset_db``; returns the manifest's ``detector_input`` block when the
+    offset is non-zero (else None: the manifest stays as before)."""
+    offs = {s["dir"].name: dataset_level_offset(s["manifest"]) for s in sources}
+    for s in sources:
+        s["remap_level"] = None
+        s["level_offset_db"] = offs[s["dir"].name]
+    if a.level_offset_db is None:
+        known = sorted({o for o in offs.values() if o is not None})
+        if len(known) > 1:
+            raise DatasetRefused(f"datasets made with different level offsets {offs}; "
+                                 "choose one with --level-offset-db")
+        level = known[0] if known else 0.0
+    else:
+        level = float(a.level_offset_db)
+        for s in sources:
+            if offs[s["dir"].name] is None:
+                raise DatasetRefused(f"{s['dir'].name}: detector input is not fixed_gray "
+                                     "(or not stated): a level offset cannot be applied")
+            s["level_offset_db"] = level
+            if level != offs[s["dir"].name]:
+                if a.no_verify:
+                    raise DatasetRefused("--no-verify with a level re-map: the stored "
+                                         "picture must be checked before re-mapping")
+                s["remap_level"] = level
+    if level == 0.0:
+        return None
+    fixed = [s for s in sources if s["level_offset_db"] is not None]
+    shas = {(s["manifest"]["detector_input"].get("params") or {}).get("mapping_sha256")
+            for s in fixed}
+    if len(shas) != 1:
+        raise DatasetRefused(f"a level offset over datasets of different mapping files {shas}")
+    p = fixed[0]["manifest"]["detector_input"].get("params") or {}
+    return {"mapping": p.get("mapping"), "sha256": p.get("mapping_sha256"),
+            "level_offset_db": level,
+            "source": ("re-mapped from the raw dB" if any(s["remap_level"] is not None
+                                                          for s in sources)
+                       else "the datasets' stored detector input")}
+
+
+def unit_gray(src: dict, img, gray: np.ndarray) -> np.ndarray:
+    """The picture to tile: the stored one, or its re-map with the requested offset."""
+    if src.get("remap_level") is None:
+        return gray
+    return src["_pre"].run(img).gray
+
+
 def verify_gray(ds: Path, stem: str, img, gray, manifest: dict) -> None:
     di = manifest.get("detector_input") or {}
     if di.get("name") != "fixed_gray":
         return
     p = di.get("params") or {}
-    pre = make_preprocessor("fixed_gray", mapping=p.get("mapping", "fixed_gray_v1"),
-                            near_range_mask_m=float(p.get("near_range_mask_m", 0.0)))
+    pre = fixed_gray_of(manifest, dataset_level_offset(manifest) or 0.0)
     if pre.params.get("mapping_sha256") != p.get("mapping_sha256"):
         raise DatasetRefused(f"{ds.name}: made with another {p.get('mapping')} file "
                              "(SHA-256 differs)")
     if not np.array_equal(pre.run(img).gray, gray):
         raise DatasetRefused(f"{ds.name}/{stem}: stored training image != fixed_gray of the "
                              "raw dB (not the detector input of this code)")
+
+
+def load_exclusions(path: Path) -> Dict[Tuple[str, str], str]:
+    """{(dataset folder name, picture stem): reason} from ``dataset,picture,reason``."""
+    import csv
+    out: Dict[Tuple[str, str], str] = {}
+    with open(path, newline="", encoding="utf-8") as f:
+        rows = csv.DictReader(f)
+        if not {"dataset", "picture", "reason"} <= set(rows.fieldnames or []):
+            raise DatasetRefused(f"{path}: needs the header dataset,picture,reason")
+        for r in rows:
+            out[(r["dataset"].strip(), r["picture"].strip())] = (r["reason"] or "").strip()
+    return out
+
+
+def _box_rows(b: dict) -> int:
+    return int(b["rows"]) if b.get("rows") is not None else \
+        int(b["box_px"]["r1"]) - int(b["box_px"]["r0"]) + 1
+
+
+def _truncated(b: dict) -> bool:
+    return bool(b.get("truncated_top")) or bool(b.get("truncated_bottom"))
+
+
+def truncation_active(a) -> bool:
+    return a.min_truncated_fraction is not None or a.min_truncated_rows is not None
+
+
+def pass_index(ds: Path, stems: List[str]) -> Dict[Tuple[str, int], Tuple[int, bool]]:
+    """{(stem, box index): (largest rows in its pass, the pass has an untruncated
+    box)} over the given pictures of one dataset. A pass = the boxes of one
+    object and side whose row-time spans lie less than ``SAME_PASS_S`` apart
+    (chained in time order); times from the sidecar's GCS ``rows_data``."""
+    spans: Dict[Tuple[Any, str], List[tuple]] = {}
+    for stem in stems:
+        sc = json.loads((ds / "images" / f"{stem}.json").read_text(encoding="utf-8"))
+        boxes = ((sc.get("perception") or {}).get("labels") or {}).get("boxes") or []
+        if not boxes:
+            continue
+        t = [float(r["t_s"]) for r in (sc.get("gcs_metadata") or {}).get("rows_data") or []]
+        for i, b in enumerate(boxes):
+            for k in ("truncated_top", "truncated_bottom"):
+                if k not in b:
+                    raise DatasetRefused(f"{ds.name}/{stem}: box without {k!r}: the "
+                                         "truncation rule needs the simulator's box JSON")
+            p = b["box_px"]
+            ts = t[max(int(p["r0"]), 0): min(int(p["r1"]), len(t) - 1) + 1]
+            if not ts:
+                raise DatasetRefused(f"{ds.name}/{stem}: no row times for box {i}")
+            spans.setdefault((b["object_id"], b["side"]), []).append(
+                (min(ts), max(ts), _box_rows(b), _truncated(b), stem, i))
+    out: Dict[Tuple[str, int], Tuple[int, bool]] = {}
+    for items in spans.values():
+        items.sort()
+        group: List[tuple] = []
+        end = -math.inf
+
+        def close(g):
+            ref = max(x[2] for x in g)
+            whole = any(not x[3] for x in g)
+            for x in g:
+                out[(x[4], x[5])] = (ref, whole)
+        for it in items:
+            if group and it[0] - end >= SAME_PASS_S:
+                close(group)
+                group, end = [], -math.inf
+            group.append(it)
+            end = max(end, it[1])
+        if group:
+            close(group)
+    return out
+
+
+def rule_drop(b: dict, key: Tuple[str, int], passes, a) -> Tuple[Optional[str], bool]:
+    """(the rule that drops box ``b`` -- ``near_range`` / ``truncated`` -- or None;
+    whether the truncation rule ran on N only)."""
+    if a.min_ground_range_m is not None:
+        if b.get("ground_m") is None:
+            raise DatasetRefused(f"box {key} has no ground_m: the near-range rule needs "
+                                 "the simulator's box JSON")
+        if float(b["ground_m"]) < float(a.min_ground_range_m):
+            return "near_range", False
+    if truncation_active(a) and _truncated(b):
+        rows = _box_rows(b)
+        n = int(a.min_truncated_rows or 0)
+        f = float(a.min_truncated_fraction or 0.0)
+        ref, whole = passes.get(key, (rows, False))
+        if not whole:
+            return ("truncated" if rows < n else None), True
+        if rows < n or rows < f * ref:
+            return "truncated", False
+    return None, False
 
 
 def tile_labels(boxes: List[dict], vis: List[str], c0: int, cols: int, rows: int, T: int,
@@ -286,18 +487,48 @@ def plan_units(sources, a, counts) -> List[dict]:
     for src in sources:
         ds, manifest, split, labelled = src["dir"], src["manifest"], src["split"], src["labelled"]
         c = counts[split]
-        for js in sorted((ds / "images").glob("*.json")):
-            stem = js.stem
+        stems = [js.stem for js in sorted((ds / "images").glob("*.json"))]
+        if a.exclude_pictures is not None:
+            kept = []
+            for stem in stems:
+                why = a.exclusions.get((ds.name, stem))
+                if why is None:
+                    kept.append(stem)
+                    continue
+                a.exclusions_matched.add((ds.name, stem))
+                c["pictures_excluded"] += 1
+                c["pictures_excluded_by_reason"][why] = \
+                    c["pictures_excluded_by_reason"].get(why, 0) + 1
+            stems = kept
+        rules = a.min_ground_range_m is not None or truncation_active(a)
+        passes = pass_index(ds, stems) if labelled and truncation_active(a) else {}
+        for stem in stems:
             img, gray, valid, sidecar = picture(ds, stem, manifest)
             if not a.no_verify:
                 verify_gray(ds, stem, img, gray, manifest)
+            gray = unit_gray(src, img, gray)
             boxes = (((sidecar.get("perception") or {}).get("labels") or {}).get("boxes") or []
                      if labelled else [])
             for b in boxes:
                 check_box_class(ds, stem, b, src["names"])
             boxes = [dict(b, class_id=src["remap"][int(b["class_id"])]) for b in boxes]
-            vis = [classify(box_contrast(img.db, boxes, b), float(b.get("shadow_m") or 0.0),
-                            a.visibility_db, DEFAULT_MIN_SHADOW_M) for b in boxes]
+            if rules:
+                keep = []
+                for i, b in enumerate(boxes):
+                    why, n_only = rule_drop(b, (stem, i), passes, a)
+                    if n_only:
+                        c["truncated_no_whole_box"] += 1
+                    if why is not None:
+                        c["dropped_" + why] += 1
+                    keep.append(why is None)
+                # a dropped box still marks its rows as not background for the others
+                vis = [classify(box_contrast(img.db, boxes, b), float(b.get("shadow_m") or 0.0),
+                                a.visibility_db, DEFAULT_MIN_SHADOW_M)
+                       for b, k in zip(boxes, keep) if k]
+                boxes = [b for b, k in zip(boxes, keep) if k]
+            else:
+                vis = [classify(box_contrast(img.db, boxes, b), float(b.get("shadow_m") or 0.0),
+                                a.visibility_db, DEFAULT_MIN_SHADOW_M) for b in boxes]
             for v in vis:
                 c["boxes_" + v] += 1
             c["pictures"] += 1
@@ -355,6 +586,7 @@ def write_units(out: Path, units: List[dict], sources, a, counts) -> None:
             if u["stem"] not in cache:                 # one picture at a time
                 cache.clear()
                 img, gray, valid, sidecar = picture(src["dir"], u["stem"], src["manifest"])
+                gray = unit_gray(src, img, gray)
                 tiles = ({} if a.mode == "full" else
                          {t.c0: t for t in cut_tiles(gray, valid, cfg)})
                 cache[u["stem"]] = (img, gray, sidecar, tiles)
@@ -381,6 +613,8 @@ def write_units(out: Path, units: List[dict], sources, a, counts) -> None:
                                                                    if a.mode == "tiles" else W // 2),
                                              "bin_pitch_m": img.bin_pitch_m,
                                              "key": (sidecar.get("perception") or {}).get("key")}})
+            if a.detector_input_block is not None:      # non-zero offset only
+                meta["detector_input"] = a.detector_input_block
             with open(out / "images" / split / f"{u['unit']}.json", "x", encoding="utf-8") as f:
                 json.dump(meta, f, indent=1, sort_keys=True)
             c = counts[split]
@@ -401,6 +635,57 @@ def data_yaml(names: List[str], splits: List[str], channels: int) -> str:
         return head + "\n".join(lines) + "\nnc: 0\nnames: {}\n"
     return (head + "\n".join(lines) + f"\nnc: {len(names)}\nnames:\n"
             + "".join(f"  {i}: {n}\n" for i, n in enumerate(names)))
+
+
+def add_rule_args(ap) -> None:
+    """The three label rules (shared with ``evaluate_detector.py``; all off by default)."""
+    ap.add_argument("--min-ground-range-m", type=float, default=None,
+                    help="drop boxes with ground_m below this (owner: 5.0)")
+    ap.add_argument("--min-truncated-fraction", type=float, default=None,
+                    help="keep a box cut by the picture edge only if its rows >= this x the "
+                         "largest of its object in the same pass (owner: 0.4)")
+    ap.add_argument("--min-truncated-rows", type=int, default=None,
+                    help="... and its rows >= this (owner: 8)")
+    ap.add_argument("--exclude-pictures", type=Path, default=None,
+                    help="CSV dataset,picture,reason: pictures left out entirely")
+
+
+def prepare_rules(a) -> None:
+    a.exclusions = load_exclusions(a.exclude_pictures) if a.exclude_pictures else {}
+    a.exclusions_matched = set()
+
+
+def rules_record(a) -> Dict[str, Any]:
+    """The rules' entries for the manifest / results (only those given)."""
+    out: Dict[str, Any] = {}
+    if a.min_ground_range_m is not None:
+        out["min_ground_range_m"] = a.min_ground_range_m
+        out["near_range"] = "drop boxes with ground_m < min_ground_range_m (negative included)"
+    if truncation_active(a):
+        out.update({"min_truncated_fraction": a.min_truncated_fraction,
+                    "min_truncated_rows": a.min_truncated_rows, "same_pass_s": SAME_PASS_S,
+                    "truncated": "a box with truncated_top/bottom is kept only if rows >= "
+                                 "min_truncated_rows and rows >= min_truncated_fraction x the "
+                                 "largest rows of its object and side in the same pass; with "
+                                 "no untruncated box in the pass, on min_truncated_rows only"})
+    if a.exclude_pictures is not None:
+        out["exclude_pictures"] = {
+            "file": str(a.exclude_pictures),
+            "sha256": hashlib.sha256(Path(a.exclude_pictures).read_bytes()).hexdigest(),
+            "rows": len(a.exclusions)}
+    return out
+
+
+def exclusions_record(a, dataset_names) -> Optional[Dict[str, Any]]:
+    if a.exclude_pictures is None:
+        return None
+    mine = {k for k in a.exclusions if k[0] in dataset_names}
+    by: Dict[str, int] = {}
+    for k in a.exclusions_matched:
+        by[a.exclusions[k]] = by.get(a.exclusions[k], 0) + 1
+    return {"rows": len(a.exclusions), "rows_for_these_datasets": len(mine),
+            "matched": len(a.exclusions_matched), "by_reason": dict(sorted(by.items())),
+            "unmatched_for_these_datasets": len(mine - a.exclusions_matched)}
 
 
 def main(argv=None) -> int:
@@ -426,7 +711,13 @@ def main(argv=None) -> int:
                          "instead of the union of the datasets' names")
     ap.add_argument("--no-verify", action="store_true",
                     help="skip the bit-exact check of the stored detector input")
+    add_rule_args(ap)
+    ap.add_argument("--level-offset-db", type=float, default=None,
+                    help="re-map every picture from the raw dB with this declared level "
+                         "offset [dB] (simulated data; owner 2026-11-30: -2.0); default: "
+                         "each dataset's own detector input")
     a = ap.parse_args(argv)
+    prepare_rules(a)
 
     split = load_split(a.split)
     sources = []
@@ -439,6 +730,10 @@ def main(argv=None) -> int:
         sources.append({"index": i, "dir": ds, "manifest": manifest, "split": s, "key": key,
                         "labelled": names is not None, "names": names,
                         "manifest_sha256": hashlib.sha256(mtext.encode()).hexdigest()})
+    a.detector_input_block = plan_levels(sources, a)
+    for s in sources:
+        if s["remap_level"] is not None:
+            s["_pre"] = fixed_gray_of(s["manifest"], s["remap_level"])
     fixed = None
     if a.classes:
         import yaml
@@ -454,7 +749,17 @@ def main(argv=None) -> int:
                 "dropped_partial": 0, "dropped_narrow": 0, "units_excluded_faint": 0,
                 "boxes_visible": 0, "boxes_faint": 0, "boxes_unmeasurable": 0,
                 "tiles_skipped": 0, "empty_dropped": 0, "by_class": {}}
-    counts = {s: zero() for s in SPLITS}
+
+    def zero_rules():
+        z = zero()
+        if a.min_ground_range_m is not None:
+            z["dropped_near_range"] = 0
+        if truncation_active(a):
+            z.update(dropped_truncated=0, truncated_no_whole_box=0)
+        if a.exclude_pictures is not None:
+            z.update(pictures_excluded=0, pictures_excluded_by_reason={})
+        return z
+    counts = {s: zero_rules() for s in SPLITS}
     units = plan_units(sources, a, counts)
     units = sample_empty(units, a.empty_fraction, a.seed, counts)
 
@@ -482,7 +787,8 @@ def main(argv=None) -> int:
                                "columns are inside and the clipped box >= min_width_px wide; "
                                "else drop the label, keep the tile",
                   "min_highlight_fraction": a.min_highlight_fraction,
-                  "min_width_px": a.min_width_px, "empty_fraction_train": a.empty_fraction},
+                  "min_width_px": a.min_width_px, "empty_fraction_train": a.empty_fraction,
+                  **rules_record(a)},
         "classes": {"source": "union_by_name" if fixed is None else "classes_file",
                     "nc": len(classes), "names": classes,
                     "per_dataset": {s["dir"].name: {str(k): n for k, n in (s["names"] or {}).items()}
@@ -499,7 +805,16 @@ def main(argv=None) -> int:
                    for s, c in counts.items()},
         "config": {k: (str(v) if isinstance(v, Path) else
                                          [str(x) for x in v] if isinstance(v, list) else v)
-                                     for k, v in vars(a).items()}}
+                                     for k, v in vars(a).items()
+                   if k not in RUNTIME_KEYS and not (k in NEW_OPTIONS and v is None)}}
+    if a.detector_input_block is not None:
+        manifest["detector_input"] = a.detector_input_block
+    excl = exclusions_record(a, {s["dir"].name for s in sources})
+    if excl is not None:
+        manifest["exclusions"] = excl
+        if excl["unmatched_for_these_datasets"]:
+            print(f"warning: {excl['unmatched_for_these_datasets']} listed picture(s) of these "
+                  "datasets not found", file=sys.stderr)
     with open(out / "manifest.json", "x", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1, sort_keys=True)
     print(f"{sum(c['units'] for c in counts.values())} unit(s) -> {out}")
@@ -508,6 +823,11 @@ def main(argv=None) -> int:
         print(f"  {s}: {c['units']} units ({c['units_with_labels']} labelled), {c['labels']} "
               f"labels, {c['dropped_partial']} cut labels dropped, {c['boxes_faint']} faint "
               f"boxes, {c['units_excluded_faint']} units left out")
+        extra = {k: c[k] for k in ("dropped_near_range", "dropped_truncated",
+                                   "truncated_no_whole_box", "pictures_excluded") if k in c}
+        if extra:
+            print("    rules: " + ", ".join(f"{k} {v}" for k, v in extra.items())
+                  + (f" {c['pictures_excluded_by_reason']}" if "pictures_excluded" in c else ""))
     return 0
 
 

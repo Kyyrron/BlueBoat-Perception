@@ -120,6 +120,20 @@ def test_live_perception_path_georeferences_with_convention_3(qapp_module, pings
 sources `~/ros2_ws/install` the test needs `colcon build --packages-select blueboat_perception`
 first.
 
+## R-6 BlueBoat-MCS — pass the detector-input level offset to Perception (2026-11-30)
+
+**What.** Since 2026-11-30 `perception_launch.py` takes `detector_input_level_offset_db`
+(empty = the config's 0.0; DESIGN §4.3, topics §6). A detector trained on tiles made with
+the owner's −2.0 dB (simulated data) must receive the same input in a live simulated
+mission. Today `launch_manager.perception_command` passes no such argument, so a live
+campaign run would feed the detector the 0.0 input.
+
+**Request.** For personalized-world Gazebo launches only (never for a real-robot
+`mode:=normal` launch), MCS appends `detector_input_level_offset_db:=<value>`. The value
+should come from the model card of the selected weights (`model.json`
+`detector_input.level_offset_db`) or from an explicit field. Nothing is needed until the
+campaign runs a trained detector live. Not done here: MCS is not edited in this work.
+
 ## Coordination note — BlueBoat-MCS launch dialog
 
 `BlueBoat-Control/docs/REQUESTS.md` R-1 (2026-10-15, another work stream) asks MCS for a

@@ -27,7 +27,7 @@ images + metadata  →  [preprocess: fixed_gray]  →  detector: dummy | YOLO ov
 |---|---|
 | ROS-free core; thin ROS node; offline CLI over recorded sessions | Confidence calibration on held-out simulated worlds (temperature / Platt, R11) |
 | Dummy detector reproducing the GCS dummy, labelled dummy everywhere (still the default) | Labels from real imagery (an annotation source) |
-| **YOLO detector over across-track tiles** (Ultralytics, YOLO11s / YOLO26s; 2026-10-23, §4.4, §4.10) | Trained weights: built by the owner's simulated worlds (§15) |
+| **YOLO detector over across-track tiles** (Ultralytics, YOLO11s / YOLO26s; 2026-10-23, §4.4, §4.10; project choice YOLO26n since 2026-11-30, §15) | Trained weights: built by the owner's simulated worlds (§15) |
 | Detections on `/sss_ai/detections` (existing GCS slot) + per-image records | |
 | Dataset-creation **mode** and writer, with YOLO labels from simulator ground truth (2026-10-16, §7); **tile datasets**, training and evaluation tools (2026-10-23, §7.1, §15) | |
 | Identity preprocessing stage + the study | Any image-changing preprocessing, after your Phase 4 decision |
@@ -218,6 +218,32 @@ Rules:
   - No per-image statistics and no TVG law.
 - **`identity` (the baseline, 6.1):** the detector input is the GCS display PNG as is.
 - **`near_range_mask_m` (6.5):** independent of the mapping; 0.0 (off) or e.g. 0.75.
+- **Declared level offset `level_offset_db` (owner, 2026-11-30; `fixed_gray` only).**
+  `gray = round(255·clip((db + level_offset_db − g − R(s) − lo)/(hi − lo), 0, 1))`: the
+  offset is added to the raw dB before the gain step, the range reference and the window.
+  - *Why.* Simulated seabed is brighter than real: +1 to +2 dB at 8–20 m inside the
+    validated envelope [P12 §4]. Dataset trial 01 measured +4.1 dB against the Makurazaki
+    recordings at matched grazing angle [P13 §5.1], but those are at about 10 m altitude,
+    where the simulator is known to be too bright (+6 to +16 dB [P14 §2.3]), so that figure
+    is an upper bound. With `fixed_gray_v1`, 4–7 % of the simulated seabed at 8–20 m clips
+    at 255 [P13 §5.1], and a highlight on bright seabed is then lost in the 8-bit picture.
+    The owner's value for simulated data is **−2.0 dB**, with brightness augmentation in
+    training covering the rest of the uncertainty.
+  - *Not a refit* (non-negotiable 7): the parameter file and its name stay `fixed_gray_v1`.
+    The offset is a separate, declared input in `params` (`level_offset_db`), so it is in
+    every record, dataset manifest and sidecar, tile manifest and sidecar
+    (`detector_input: {mapping, sha256, level_offset_db}`), model card and evaluation that
+    used it. It is written **only when non-zero**: at 0.0 the code path and every output
+    are byte-identical to before.
+  - *Simulation only.* Real data use 0.0. A non-zero value is not refused on undeclared
+    data. Instead the node, when the run has no `world_dir` and `use_sim_time` is off, and
+    the offline CLI, without `--world`, write `LEVEL_OFFSET_WARNING` into
+    `provenance.warnings`. That is the run-dependent part of a record, so offline still
+    equals live. `identity` refuses a non-zero offset (it maps no dB).
+  - *Where.* Node parameter `detector_input_level_offset_db` (topics §6; launch argument of
+    the same name), `cli/offline.py --level-offset-db`, dataset mode (the training image
+    is the detector input), `tools/make_tile_dataset.py --level-offset-db` and
+    `tools/evaluate_detector.py --level-offset-db` (§7.1, §15).
 - **Disabled boundaries (6.6, 6.7):** `roll_correction=True` and the deferred options
   (geometric correction, despeckling, histogram equalisation, Retinex) raise.
 - **Placement (Q4).** Options needing per-ping data or changing geometry belong to SSS's
@@ -540,6 +566,37 @@ cwd. Normally `~/ros2_ws/data/` (file-interfaces skill). Names are claimed exclu
   Ultralytics' tips page says "All instances … must be labeled. Partial labeling will not
   work" [S1]; a fragment with < 50 % of its highlight in a tile is such an unlabelled
   instance. Expected to be rare on a surface vessel (short shadows, owner).
+- **Label rules for the first training (owner, 2026-11-29/30; off by default, recorded in
+  the manifest's `rules` only when given).** They act on the box JSON of `sim_labels`
+  (`ground_m`, `truncated_top` / `truncated_bottom`, `rows`, `object_id`, `side`). A box
+  they drop loses its label, the tile is kept, and the box still counts as "not
+  background" when the other boxes' visibility is measured. Counts are per picture box.
+  - *Near range* `--min-ground-range-m 5`: a box with `ground_m < 5` is dropped,
+    negative values included (the object across the track, often boxed on both sides of
+    the water column). Why: the simulator's validated ground range starts at 5 m [P12 §2],
+    and under the boat the labels are wrong. Dataset trial 01 moved 2 310 such boxes, 727
+    of them with a negative ground range [P13 §5.1].
+  - *Along-track slivers* `--min-truncated-fraction 0.4 --min-truncated-rows 8`: a box
+    cut by the picture's top or bottom edge is kept only if `rows ≥ 8` and `rows ≥ 0.4 ×`
+    the largest `rows` of the same object on the same side in the same pass. A pass is the
+    boxes of the dataset whose row times lie less than 10 s apart, chained in time order;
+    times come from the sidecar's `rows_data`. Why: the GCS overlaps consecutive pictures
+    by 50 % along track, so the whole object is normally in a neighbouring picture and the
+    sliver adds only a misleading label. A pass with no untruncated box keeps the rule on
+    N only (`truncated_no_whole_box`).
+  - *Excluded pictures* `--exclude-pictures FILE` (CSV `dataset,picture,reason`, with the
+    dataset's folder name and the picture's stem): the pictures are left out entirely,
+    also from the pass reference, and counted by reason (`exclusions`). The trial's list
+    covers stop-and-go stalls, altitude outside 4.5–7.0 m and parts after an
+    interruption [P13 §5, §5.1].
+  - The evaluation (§15) applies the same three options to the full-picture ground truth.
+- **Level offset** (§4.3): without `--level-offset-db` each dataset's own detector input
+  is tiled, and datasets of different offsets are refused. With it, the stored picture is
+  first checked bit for bit against `fixed_gray` with the offset the dataset was made with
+  (`manifest.detector_input.params.level_offset_db`, absent = 0.0), then re-mapped from
+  the raw dB with the requested one. Unclear cases are refused, not guessed: an `identity`
+  dataset or one without `detector_input`, `--no-verify` with a re-map, or sources of
+  different mapping files.
 - **Background:** empty tiles are capped at 10 % of the **train** units (seeded;
   Ultralytics' "about 0–10 % background images" [S1]); val and test keep every unit.
 - **Classes:** datasets are joined **by name**: the tile dataset's list is the sorted union
@@ -677,11 +734,34 @@ Corpus tests skip cleanly without `$BLUEBOAT_DATA_DIR` data.
 - Typed messages once Belief exists.
 
 ## 15. Training and evaluation — `tools/train_yolo.py`, `tools/evaluate_detector.py` (2026-10-23)
+- **Model: YOLO26n, COCO-pretrained (owner, 2026-11-30).** `train_yolo.py --model` takes
+  `yolo11n.pt | yolo11s.pt | yolo26n.pt | yolo26s.pt`; the project's choice is
+  `yolo26n.pt`. Reasons:
+  - *Newest Ultralytics family.* Released January 2026 (owner's statement; the docs page
+    read on 2026-11-30 gives no date). It has STAL ("Small-Target-Aware Label Assignment
+    … maintain positive label coverage for small objects") and an optional one-to-one,
+    NMS-free head [S1 `models/yolo26`, read 2026-11-30]. Prediction still defaults to the
+    one-to-many head with NMS: Ultralytics' `nms` is "None: external NMS (default)" and
+    the adapter never sets it [S1 `default.yaml` 8.4.222]. So the in-tile NMS, the shift
+    back into picture pixels and the merge stay as they are (§4.10). A test with an
+    NMS-free fake head shows its output goes through shift-and-merge unchanged.
+  - *Nano.* The published side-scan comparisons in the project's literature notes find
+    the smallest gap between noisy and clean data for the nano models (YOLO26n: mAP50
+    0.892 noisy, 0.885 clean; 2.375 M parameters), and model size correlates with
+    overfitting [P11 §2, Liu D. et al. 2026]. The risk here is simulation-to-real
+    transfer, not capacity.
+  - *COCO-pretrained.* Transfer learning is the largest lever in the same sources
+    (e.g. YOLO11n mAP50:95 0.674 → 0.731) [P11 §2, Liu et al. 2026].
+  - *Needs* `ultralytics` ≥ the 8.4 release that ships `yolo26n.pt`. 8.4.184 (the laptop,
+    2026-10-23) and 8.4.222 (inspected 2026-11-30) both do; srv11 has no ultralytics or
+    torch installed.
 - **Training:** YOLO11s or YOLO26s from their pretrained checkpoints, seeded,
   `deterministic=True`, on a tile dataset (`imgsz` 256) or a full-picture dataset (`imgsz`
   640). Output `<root>/data/Perception_models/<name>/` with `model.json` (family,
   checkpoint, dataset + manifest SHA-256 + split, seed, every argument, versions, code
-  version, `best.pt` SHA-256). Ultralytics trains on `train` and picks `best.pt` on `val`.
+  version, `best.pt` SHA-256; since 2026-11-30 also `detector_input` with
+  `level_offset_db`, copied from the tile manifest, or 0.0 stated when it has none).
+  Ultralytics trains on `train` and picks `best.pt` on `val`.
 - **Augmentation, explicit** (Ultralytics' defaults [S1] are for photographs): no hue /
   saturation (`hsv_h = hsv_s = 0`), mild brightness (`hsv_v` 0.2), no rotation, shear or
   perspective (they mix range and along-track), `mosaic = mixup = cutmix = copy_paste =
@@ -696,7 +776,13 @@ Corpus tests skip cleanly without `$BLUEBOAT_DATA_DIR` data.
 - **Evaluation** on whole pictures of held-out worlds, through the real pipeline (tiling,
   merge, cap), against the full-picture labels (faint = ignore): AP50, AP50:95 (COCO
   101-point), per class, recall per slant-range band and per class and false detections
-  per picture at 0.10, latency per picture (CPU; GPU if present). Choices (merge rule and
+  per picture at 0.10, latency per picture (CPU; GPU if present). Since 2026-11-30:
+  recall per **ground-range** band of the box (`ground_m`; 5–8, 8–14, 14–20 m, the
+  envelope's bands [P12 §2]); the §7.1 label rules with the same options, where a
+  near-range or sliver box is an ignore region like a faint one and an excluded picture
+  is skipped; and `--level-offset-db`, which must equal the model card's value (a
+  mismatch, or a non-zero offset with no card, is refused unless `--allow-level-mismatch`;
+  `results.json` `level` records both). Choices (merge rule and
   threshold, stride) are made on `val`; `test` is report-only and flagged so.
 - **Arms**, each with YOLO11s and YOLO26s: (a) whole strip letterboxed at 640; (b) tiles
   256 / stride 128; (c) tiles 256 / stride 64; on (b): merge `nms` vs `greedy_nmm`; and

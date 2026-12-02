@@ -23,6 +23,21 @@ Two mappings, switched by one configuration value (``preprocess``):
   A pixel's grey level depends only on its own dB, its row's gain and its
   column's slant range: no per-image min/max stretch, no histogram equalisation.
 
+**Declared level offset (simulation only; owner, 2026-11-30).** ``fixed_gray``
+takes ``level_offset_db`` (default 0.0), added to the raw dB *before* the gain
+step, the range reference and the window::
+
+      gray = round(255 · clip((db + level_offset_db − g − R(s) − lo) / (hi − lo), 0, 1))
+
+It is **not a refit** of the mapping (non-negotiable 7): the parameter file and
+its name stay as they are; the offset is a separate, declared input, stated in
+``params`` (hence in every record, dataset manifest and sidecar) whenever it is
+non-zero. At 0.0 the code path, ``params`` and every output are byte-identical
+to before. Simulated seabed is brighter than real (``SIM_VALIDITY_CONDITIONS.md``
+§4): the owner's value for simulated data is −2.0 dB; **real data use 0.0**
+(a non-zero value on undeclared data is not refused, the caller writes a warning
+into the record's ``provenance``; ``LEVEL_OFFSET_WARNING``).
+
 Independent of the mapping, ``near_range_mask_m`` (decision 6.5) blanks the
 detector input at slant ranges below the given distance (0.0 = off, 0.75 = the
 GCS's live nadir blank); masked pixels are 0 and ``valid`` False.
@@ -56,6 +71,16 @@ DEFAULT_FIXED_GRAY = "fixed_gray_v1"
 #: Deferred options (decision 6.7: "not yet") -- named so a configuration that
 #: asks for one fails loudly instead of being ignored.
 DEFERRED = ("geometric_correction", "despeckle", "histogram_equalisation", "retinex")
+#: What the node / offline CLI write into ``provenance.warnings`` when a non-zero
+#: level offset is applied to data not declared simulated.
+LEVEL_OFFSET_WARNING = ("detector_input_level_offset_db is a simulation-only setting "
+                        "(owner, 2026-11-30); this input is not declared simulated, and "
+                        "real data use 0.0")
+
+
+def level_offset_warning(offset_db: float, simulated: bool):
+    """The provenance warning for a non-zero offset on undeclared data, else None."""
+    return LEVEL_OFFSET_WARNING if float(offset_db) != 0.0 and not simulated else None
 
 
 @dataclass(frozen=True, eq=False)
@@ -110,7 +135,10 @@ class _Base:
     version = "1"
 
     def __init__(self, near_range_mask_m: float = 0.0,
-                 roll_correction: bool = False) -> None:
+                 roll_correction: bool = False, level_offset_db: float = 0.0) -> None:
+        if float(level_offset_db) != 0.0:
+            raise ValueError(f"{self.name}: level_offset_db applies to the raw dB of "
+                             "fixed_gray only")
         if roll_correction:
             raise NotImplementedError(
                 "roll correction is disabled: no validated method exists for this "
@@ -153,8 +181,12 @@ class FixedGray(_Base):
     name = "fixed_gray"
 
     def __init__(self, mapping: str = DEFAULT_FIXED_GRAY, near_range_mask_m: float = 0.0,
-                 roll_correction: bool = False) -> None:
+                 roll_correction: bool = False, level_offset_db: float = 0.0) -> None:
         super().__init__(near_range_mask_m, roll_correction)
+        #: Declared dB offset added before the mapping (simulation only; 0.0 = none)
+        self.level_offset_db = float(level_offset_db)
+        if not np.isfinite(self.level_offset_db):
+            raise ValueError("level_offset_db must be finite")
         self.mapping = load_fixed_gray(mapping)
         rr = self.mapping["range_reference"]
         self._x = np.asarray(rr["log10_slant_m"], np.float64)
@@ -166,9 +198,12 @@ class FixedGray(_Base):
 
     @property
     def params(self) -> Dict[str, Any]:
-        return {"near_range_mask_m": self.near_range_mask_m,
-                "mapping": self.mapping["name"], "mapping_sha256": self.mapping["_sha256"],
-                "window_db": [self._lo, self._hi]}
+        out = {"near_range_mask_m": self.near_range_mask_m,
+               "mapping": self.mapping["name"], "mapping_sha256": self.mapping["_sha256"],
+               "window_db": [self._lo, self._hi]}
+        if self.level_offset_db != 0.0:          # stated only when used: 0.0 stays byte-identical
+            out["level_offset_db"] = self.level_offset_db
+        return out
 
     def reference(self, slant_m: np.ndarray) -> np.ndarray:
         """R(s): the fixed range-reference curve, held flat outside its range."""
@@ -180,7 +215,10 @@ class FixedGray(_Base):
         H, W = img.shape
         port, s = geo.column_slant(W, img.bin_pitch_m)
         g = np.where(port[None, :], img.rows.gain_port[:, None], img.rows.gain_stbd[:, None])
-        y = np.asarray(img.db, np.float64) - g - self.reference(s)[None, :]
+        db = np.asarray(img.db, np.float64)
+        if self.level_offset_db != 0.0:
+            db = db + self.level_offset_db
+        y = db - g - self.reference(s)[None, :]
         u = np.clip((y - self._lo) / (self._hi - self._lo), 0.0, 1.0)
         out = np.rint(255.0 * np.nan_to_num(u, nan=0.0)).astype(np.uint8)
         return out
@@ -206,4 +244,6 @@ def make_preprocessor(name: str, **kwargs) -> Preprocessor:
         raise ValueError(f"unknown preprocessor {name!r}; known: {sorted(PREPROCESSORS)}")
     if cls is Identity:
         kwargs.pop("mapping", None)
+        if not float(kwargs.get("level_offset_db", 0.0) or 0.0):
+            kwargs.pop("level_offset_db", None)
     return cls(**kwargs)

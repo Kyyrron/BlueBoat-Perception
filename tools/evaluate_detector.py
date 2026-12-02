@@ -19,12 +19,24 @@ labels; tile-edge label rules play no part here.
 - Faint boxes (``label_visibility.py``, the tile writer's rule) are *ignore*
   regions: a detection matching one is neither a hit nor a false alarm, and
   missing one is not a miss.
+- The tile writer's three label rules (``make_tile_dataset.py``, owner
+  2026-11-29/30), with the same options and meaning on the full-picture ground
+  truth: a near-range box (``--min-ground-range-m``) or a truncated sliver
+  (``--min-truncated-fraction`` / ``--min-truncated-rows``) becomes an *ignore*
+  region like a faint box; a picture listed in ``--exclude-pictures`` is skipped.
+  Counted in ``results.json`` (``ignored_by_reason``, ``exclusions``).
+- ``--level-offset-db`` (default 0.0) is the declared detector-input level
+  offset fed to the pipeline; it must equal the model card's
+  ``detector_input.level_offset_db`` (a card without one = 0.0): a mismatch, or
+  a non-zero offset with no card, is refused unless ``--allow-level-mismatch``,
+  and recorded either way (``level``).
 - Metrics (``results.json``):
   - AP50 and AP50:95, COCO-style (101-point interpolated precision, IoU
     0.50:0.05:0.95, greedy matching by descending score, per class, then the
     mean over the classes present), overall and per class;
-  - recall per slant-range band of the box centre (``--range-bands``) and per
-    class, at ``--operating-threshold`` (0.10 = ``map_min_confidence``) and
+  - recall per slant-range band of the box centre (``--range-bands``), per
+    ground-range band of the box (``ground_m``, ``--ground-range-bands``, default
+    5-8, 8-14, 14-20 m) and per class, at ``--operating-threshold`` (0.10 = ``map_min_confidence``) and
     IoU 0.5;
   - false detections per picture at that threshold;
   - latency per picture (pipeline only; p50 / p95 / max) on ``--detector-device``.
@@ -52,13 +64,18 @@ TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
-from make_tile_dataset import (DatasetRefused, check_box_class, check_classes,  # noqa: E402
-                               code_version, load_split, picture, split_of)
+from make_tile_dataset import (RUNTIME_KEYS, DatasetRefused, add_rule_args,  # noqa: E402
+                               check_box_class, check_classes, code_version,
+                               exclusions_record, load_split, pass_index, picture,
+                               prepare_rules, rule_drop, rules_record, split_of,
+                               truncation_active)
 from label_visibility import DEFAULT_MIN_SHADOW_M, DEFAULT_THRESHOLD_DB  # noqa: E402
 from label_visibility import box_contrast, classify  # noqa: E402
 
 from blueboat_perception.core.dataroot import claim_dir, data_root, safe_name  # noqa: E402
-from blueboat_perception.core.detectors.yolo import PARAM_DEFAULTS, detector_args  # noqa: E402
+from blueboat_perception.core.detectors.yolo import (PARAM_DEFAULTS,  # noqa: E402
+                                                     card_level_offset, detector_args,
+                                                     model_card)
 from blueboat_perception.core.pipeline import Pipeline, PipelineConfig  # noqa: E402
 
 RESULTS_SCHEMA = "blueboat_perception/evaluation/1"
@@ -131,7 +148,13 @@ def average_precision(scores: Sequence[float], hits: Sequence[int], n_gt: int) -
     return out / 101.0
 
 
-def evaluate(pictures: List[dict], classes: List[str], bands: List[float], thr: float) -> dict:
+def _band_recall(edges: List[float], hit: np.ndarray, n: np.ndarray) -> List[dict]:
+    return [{"band_m": [edges[i], edges[i + 1]], "n_gt": int(n[i]),
+             "recall": (float(hit[i] / n[i]) if n[i] else None)} for i in range(len(n))]
+
+
+def evaluate(pictures: List[dict], classes: List[str], bands: List[float], thr: float,
+             ground_bands: Sequence[float] = (5.0, 8.0, 14.0, 20.0)) -> dict:
     present = sorted({g["class_id"] for p in pictures for g in p["gts"] if not g["ignore"]})
     per_class = {}
     for c in present:
@@ -156,6 +179,9 @@ def evaluate(pictures: List[dict], classes: List[str], bands: List[float], thr: 
     edges = list(bands)
     band_hit = np.zeros(len(edges) - 1, int)
     band_n = np.zeros(len(edges) - 1, int)
+    gedges = list(ground_bands)
+    gband_hit = np.zeros(max(len(gedges) - 1, 0), int)
+    gband_n = np.zeros(max(len(gedges) - 1, 0), int)
     cls_hit: Dict[str, List[int]] = {}
     false = []
     for p in pictures:
@@ -170,6 +196,11 @@ def evaluate(pictures: List[dict], classes: List[str], bands: List[float], thr: 
                 if 0 <= b < len(band_n):
                     band_n[b] += 1
                     band_hit[b] += int(u)
+                if gt.get("ground_m") is not None:
+                    b = np.searchsorted(gedges, gt["ground_m"], side="right") - 1
+                    if 0 <= b < len(gband_n):
+                        gband_n[b] += 1
+                        gband_hit[b] += int(u)
                 name = classes[c] if c < len(classes) else str(c)
                 cls_hit.setdefault(name, [0, 0])
                 cls_hit[name][0] += int(u)
@@ -183,10 +214,8 @@ def evaluate(pictures: List[dict], classes: List[str], bands: List[float], thr: 
         "per_class": per_class,
         "operating_point": {
             "confidence": thr, "iou": 0.5,
-            "recall_by_slant_range_m": [
-                {"band_m": [edges[i], edges[i + 1]], "n_gt": int(band_n[i]),
-                 "recall": (float(band_hit[i] / band_n[i]) if band_n[i] else None)}
-                for i in range(len(band_n))],
+            "recall_by_slant_range_m": _band_recall(edges, band_hit, band_n),
+            "recall_by_ground_range_m": _band_recall(gedges, gband_hit, gband_n),
             "recall_by_class": {k: {"n_gt": v[1], "recall": v[0] / v[1] if v[1] else None}
                                 for k, v in sorted(cls_hit.items())},
             "false_detections_per_picture": {
@@ -199,6 +228,36 @@ def evaluate(pictures: List[dict], classes: List[str], bands: List[float], thr: 
         "gt_boxes": sum(1 for p in pictures for g in p["gts"] if not g["ignore"]),
         "ignored_boxes": sum(1 for p in pictures for g in p["gts"] if g["ignore"]),
     }
+
+
+def level_check(a) -> dict:
+    """The declared level offset against the model card's (``refused`` = reason)."""
+    out = {"level_offset_db": a.level_offset_db, "model_card_level_offset_db": None,
+           "card": None, "allowed_mismatch": False, "refused": None}
+    if a.detector != "yolo":
+        out["card"] = "no model (detector %s)" % a.detector
+        return out
+    card = model_card(a.detector_model) if a.detector_model else None
+    if card is None:
+        out["card"] = "no model card beside the weights"
+        mismatch = a.level_offset_db != 0.0
+        why = "no model card states the offset the model was trained with"
+    else:
+        trained = card_level_offset(card)
+        out["card"] = ("states the offset" if trained is not None
+                       else "states none (made before 2026-11-30): 0.0 assumed")
+        trained = 0.0 if trained is None else trained
+        out["model_card_level_offset_db"] = trained
+        mismatch = trained != a.level_offset_db
+        why = (f"--level-offset-db {a.level_offset_db} differs from the model card's "
+               f"{trained}")
+    if mismatch:
+        if a.allow_level_mismatch:
+            out["allowed_mismatch"] = True
+            print(f"warning: {why} (--allow-level-mismatch)", file=sys.stderr)
+        else:
+            out["refused"] = why + "; pass --allow-level-mismatch to evaluate anyway"
+    return out
 
 
 def main(argv=None) -> int:
@@ -215,8 +274,18 @@ def main(argv=None) -> int:
     ap.add_argument("--operating-threshold", type=float, default=0.10)
     ap.add_argument("--range-bands", default="0,5,10,15,20,30")
     ap.add_argument("--visibility-db", type=float, default=DEFAULT_THRESHOLD_DB)
+    ap.add_argument("--ground-range-bands", default="5,8,14,20",
+                    help="ground-range band edges [m] for the recall (box ground_m)")
     ap.add_argument("--limit", type=int, default=0, help="pictures per dataset (0 = all)")
+    add_rule_args(ap)
+    ap.add_argument("--level-offset-db", type=float, default=0.0,
+                    help="declared detector-input level offset [dB]; must equal the model "
+                         "card's (simulated data; owner 2026-11-30: -2.0)")
+    ap.add_argument("--allow-level-mismatch", action="store_true",
+                    help="evaluate although --level-offset-db differs from the model card "
+                         "(recorded)")
     a = ap.parse_args(argv)
+    prepare_rules(a)
 
     split = load_split(a.split)
     sources = []
@@ -232,11 +301,24 @@ def main(argv=None) -> int:
     if not sources:
         print(f"no dataset in split {a.on!r}", file=sys.stderr)
         return 2
+    level = level_check(a)
+    if level["refused"]:
+        print(f"refused: {level['refused']}", file=sys.stderr)
+        return 2
     det_args = detector_args(a.detector, vars(a))
-    pipeline = Pipeline(PipelineConfig(detector=a.detector, detector_args=det_args))
+    pipeline = Pipeline(PipelineConfig(detector=a.detector, detector_args=det_args,
+                                       detector_input_level_offset_db=a.level_offset_db))
     pictures, per_pic = [], []
+    rules = a.min_ground_range_m is not None or truncation_active(a)
+    ignored: Dict[str, int] = {}
     for ds, man, key, _sha, names in sources:
         stems = sorted(p.stem for p in (ds / "images").glob("*.json"))
+        if a.exclude_pictures is not None:
+            for st in stems:
+                if (ds.name, st) in a.exclusions:
+                    a.exclusions_matched.add((ds.name, st))
+            stems = [st for st in stems if (ds.name, st) not in a.exclusions]
+        passes = pass_index(ds, stems) if truncation_active(a) else {}
         for stem in stems[:a.limit or None]:
             img, _gray, _valid, sidecar = picture(ds, stem, man)
             boxes = ((sidecar.get("perception") or {}).get("labels") or {}).get("boxes") or []
@@ -246,13 +328,20 @@ def main(argv=None) -> int:
             rec, dets = pipeline.run(img)
             ms = 1000.0 * (time.perf_counter() - t0)
             gts = []
-            for b in boxes:
+            for i, b in enumerate(boxes):
                 p = b["box_px"]
                 v = classify(box_contrast(img.db, boxes, b), float(b.get("shadow_m") or 0.0),
                              a.visibility_db, DEFAULT_MIN_SHADOW_M)
-                gts.append({"box": px_box(p["r0"], p["c0"], p["r1"], p["c1"]),
-                            "class_name": str(b["type"]), "ignore": v == "faint",
-                            "slant_m": float(b.get("slant_m") or 0.0)})
+                why = rule_drop(b, (stem, i), passes, a)[0] if rules else None
+                why = why or ("faint" if v == "faint" else None)
+                if why:
+                    ignored[why] = ignored.get(why, 0) + 1
+                gt = {"box": px_box(p["r0"], p["c0"], p["r1"], p["c1"]),
+                      "class_name": str(b["type"]), "ignore": why is not None,
+                      "slant_m": float(b.get("slant_m") or 0.0)}
+                if b.get("ground_m") is not None:
+                    gt["ground_m"] = float(b["ground_m"])
+                gts.append(gt)
             d = [{"box": px_box(*x["bbox_px"]), "class_name": str(x["class_name"]),
                   "score": float(x["confidence_raw"])} for x in (dets or [])]
             pictures.append({"dets": d, "gts": gts, "latency_ms": ms})
@@ -268,7 +357,9 @@ def main(argv=None) -> int:
     for p in pictures:
         for x in p["gts"] + p["dets"]:
             x["class_id"] = cid[x["class_name"]]
-    metrics = evaluate(pictures, classes, bands, a.operating_threshold)
+    metrics = evaluate(pictures, classes, bands, a.operating_threshold,
+                       [float(x) for x in a.ground_range_bands.split(",")])
+    metrics["ignored_by_reason"] = dict(sorted(ignored.items()))
     out = claim_dir(data_root(a.data_dir) / "data" / "Perception_eval", safe_name(a.name))
     vers = {"python": platform.python_version()}
     for mod in ("ultralytics", "torch", "numpy"):
@@ -286,10 +377,14 @@ def main(argv=None) -> int:
                "datasets": [{"dir": str(ds), "world": key, "manifest_sha256": sha}
                             for ds, _m, key, sha, _n in sources],
                "split_file": str(a.split), "visibility_db": a.visibility_db,
+               "rules": rules_record(a), "level": level,
                "versions": vers, "code": code_version(), "metrics": metrics,
                "config": {k: str(v) if isinstance(v, Path) else
                           ([str(x) for x in v] if isinstance(v, list) else v)
-                          for k, v in vars(a).items()}}
+                          for k, v in vars(a).items() if k not in RUNTIME_KEYS}}
+    excl = exclusions_record(a, {ds.name for ds, *_r in sources})
+    if excl is not None:
+        results["exclusions"] = excl
     with open(out / "results.json", "x", encoding="utf-8") as f:
         json.dump(results, f, indent=1, sort_keys=True)
     with open(out / "per_picture.jsonl", "x", encoding="utf-8") as f:

@@ -120,6 +120,15 @@ def acquisition_meta(img: SeabedImageInput) -> Dict[str, Any]:
     return out
 
 
+def _offset_note(di: dict) -> str:
+    """The mapping note's addition for a declared level offset (empty at 0.0)."""
+    off = float(((di or {}).get("params") or {}).get("level_offset_db", 0.0) or 0.0)
+    if off == 0.0:
+        return ""
+    return (f"; a declared level offset of {off:+.2f} dB was added to the raw dB before "
+            f"the mapping (simulated data; the recovered intensity is dB {off:+.2f})")
+
+
 class DatasetWriter:
     def __init__(self, directory: Path, *, name: str, mode: str = "dataset",
                  world_dir: str = "", config: Optional[dict] = None,
@@ -286,7 +295,8 @@ class DatasetWriter:
             return (f"log, log_range_db {float(di['log_range_db']):.4f}: a linear dB window "
                     f"after the fixed range normalisation of {di.get('name')} "
                     f"(the Aug Studio's log mapping inverts it exactly; the recovered "
-                    f"intensity is range-normalised)")
+                    f"intensity is range-normalised)"
+                    + _offset_note(di))
         if di:
             return INTENSITY_NOTE + " (identity: the training image is the display PNG)"
         return INTENSITY_NOTE

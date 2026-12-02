@@ -51,6 +51,9 @@ def _setup(context):
                 in ("1", "true", "yes"))
     params = {"mode": mode, "dataset_name": name, "world_dir": world_dir,
               "data_dir": data_dir, "use_sim_time": sim_time}
+    level = LaunchConfiguration("detector_input_level_offset_db").perform(context).strip()
+    if level:                    # empty (default): config/perception.yaml's 0.0
+        params["detector_input_level_offset_db"] = float(level)
     actions = []
     if mode == "dataset":
         if not name:
@@ -88,6 +91,10 @@ def generate_launch_description():
         DeclareLaunchArgument("use_sim_time", default_value="false",
                               description="true in a simulation graph: the label wait "
                                           "and the ground-truth bag on /clock"),
+        DeclareLaunchArgument("detector_input_level_offset_db", default_value="",
+                              description="dB added to the raw dB before fixed_gray: "
+                                          "simulated data only (owner 2026-11-30: -2.0); "
+                                          "empty = the config's 0.0 (real data)"),
         DeclareLaunchArgument("data_dir", default_value="",
                               description="data root override (else $BLUEBOAT_DATA_DIR, "
                                           "then the workspace)"),

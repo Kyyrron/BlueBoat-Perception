@@ -41,6 +41,7 @@ from ..core.dataset import DatasetWriter
 from ..core.detectors.yolo import PARAM_DEFAULTS as YOLO_PARAMS
 from ..core.detectors.yolo import detector_args
 from ..core.pipeline import Pipeline, PipelineConfig
+from ..core.preprocess import level_offset_warning
 from ..core.records import canonical_json, comparable_json, read_jsonl
 from ..core.session import images_dir, iter_session, session_name
 
@@ -73,7 +74,8 @@ def ground_truth_labels(world_dir: Path, bag: Path, min_rows: int = 3):
 
 
 def run_session(session: Path, pipeline: Pipeline,
-                dataset: Optional[DatasetWriter] = None) -> List[dict]:
+                dataset: Optional[DatasetWriter] = None,
+                warnings: Optional[List[str]] = None) -> List[dict]:
     records = []
     # the baseline detector input IS the display PNG, so read it then
     load_png = pipeline.preprocessor.name == "identity"
@@ -82,6 +84,8 @@ def run_session(session: Path, pipeline: Pipeline,
         record["source"] = "offline"
         record["provenance"] = {"session": str(images_dir(session)),
                                 "metadata_path": img.metadata_path}
+        if warnings:
+            record["provenance"]["warnings"] = list(warnings)
         records.append(record)
         if dataset is not None:
             dataset.write(img, record, inp)
@@ -130,6 +134,10 @@ def main(argv=None) -> int:
     ap.add_argument("--detector-input-mapping", default="fixed_gray_v1")
     ap.add_argument("--near-range-mask-m", type=float, default=0.0,
                     help="mask the detector input below this slant range (0 = off)")
+    ap.add_argument("--level-offset-db", type=float, default=0.0,
+                    help="dB added to the raw dB before fixed_gray (the node's "
+                         "detector_input_level_offset_db): simulated data only, "
+                         "owner 2026-11-30: -2.0; real data 0.0")
     ap.add_argument("--turn-window-s", type=float, default=1.0)
     ap.add_argument("--calibration", default="identity")
     ap.add_argument("--footprint-row-step", type=int, default=16)
@@ -157,6 +165,7 @@ def main(argv=None) -> int:
                                        detector_input_mapping=args.detector_input_mapping,
                                        near_range_mask_m=args.near_range_mask_m,
                                        turn_window_s=args.turn_window_s,
+                                       detector_input_level_offset_db=args.level_offset_db,
                                        detector_args=detector_args(args.detector,
                                                                    vars(args))))
     if (args.world is None) != (args.ground_truth_bag is None) or \
@@ -180,7 +189,10 @@ def main(argv=None) -> int:
                                        forbidden_roots=[tree], label_source=labels,
                                        detector_input=pipeline.detector_input_info())
     t0 = time.monotonic()
-    records = run_session(session, pipeline, dataset)
+    warn = level_offset_warning(args.level_offset_db, args.world is not None)
+    if warn:
+        print(f"warning: {warn}", file=sys.stderr)
+    records = run_session(session, pipeline, dataset, [warn] if warn else None)
     elapsed = time.monotonic() - t0
     with open(out / "records.jsonl", "x", encoding="utf-8") as f:
         for r in records:

@@ -76,6 +76,17 @@ def model_card(model_path: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def card_level_offset(card: Optional[Dict[str, Any]]) -> Optional[float]:
+    """The detector-input level offset [dB] a model was trained with, from its card
+    (``detector_input.level_offset_db``, written by ``tools/train_yolo.py`` since
+    2026-11-30); None when the card does not state one (older cards: their tile
+    datasets had no offset, i.e. 0.0)."""
+    di = (card or {}).get("detector_input")
+    if not isinstance(di, dict) or di.get("level_offset_db") is None:
+        return None
+    return float(di["level_offset_db"])
+
+
 class UltralyticsRuntime:
     """The default runtime: an Ultralytics ``YOLO`` model (lazy import)."""
 
@@ -181,6 +192,9 @@ class YoloDetector:
                                     "dataset": ({"name": ds.get("name"),
                                                  "manifest_sha256": ds.get("manifest_sha256")}
                                                 if isinstance(ds, dict) else ds)})}
+            level = card_level_offset(card)
+            if level:                       # stated only when non-zero: old records unchanged
+                model_info["card"]["level_offset_db"] = level
         self.runtime = runtime
         rinfo = dict(runtime.info())
         self.names: Dict[int, str] = {int(k): str(v) for k, v in

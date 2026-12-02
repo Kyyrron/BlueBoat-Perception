@@ -81,6 +81,9 @@ class PipelineConfig:
     detector_input_mapping: str = "fixed_gray_v1"
     #: Decision 6.5: detector-input mask below this slant range [m]; 0 = off.
     near_range_mask_m: float = 0.0
+    #: Declared dB offset added to the raw dB before ``fixed_gray`` (simulated data
+    #: only, owner 2026-11-30: -2.0; real data 0.0). Stated only when non-zero.
+    detector_input_level_offset_db: float = 0.0
     #: Decision 6.2: yaw rate averaged over this many seconds of row time for
     #: the turn flags (Phase 4 M1 used 1 s; an engineering choice, not validated).
     turn_window_s: float = 1.0
@@ -100,12 +103,14 @@ class PipelineConfig:
                     calibration="identity", sigma_h_m=0.10, sigma_heading_deg=2.0,
                     sigma_nav_m=1.0, footprint_row_step=16,
                     detector_input_mapping="fixed_gray_v1", near_range_mask_m=0.0,
-                    turn_window_s=1.0, detector_args=None) -> "PipelineConfig":
+                    turn_window_s=1.0, detector_args=None,
+                    detector_input_level_offset_db=0.0) -> "PipelineConfig":
         return cls(preprocess=str(preprocess), detector=str(detector),
                    detector_args=dict(detector_args or {}),
                    calibration=str(calibration),
                    detector_input_mapping=str(detector_input_mapping),
                    near_range_mask_m=float(near_range_mask_m),
+                   detector_input_level_offset_db=float(detector_input_level_offset_db),
                    turn_window_s=float(turn_window_s),
                    uncertainty=UncertaintyParams(
                        sigma_h_m=float(sigma_h_m),
@@ -114,6 +119,12 @@ class PipelineConfig:
                    footprint_row_step=int(footprint_row_step))
 
     def to_json(self) -> dict:
+        out = self._json()
+        if self.detector_input_level_offset_db != 0.0:   # 0.0: byte-identical to before
+            out["detector_input_level_offset_db"] = self.detector_input_level_offset_db
+        return out
+
+    def _json(self) -> dict:
         return {"preprocess": self.preprocess,
                 "detector_input_mapping": self.detector_input_mapping,
                 "near_range_mask_m": self.near_range_mask_m,
@@ -134,7 +145,9 @@ class Pipeline:
         self.config = config or PipelineConfig()
         self.preprocessor = preprocessor or make_preprocessor(
             self.config.preprocess, mapping=self.config.detector_input_mapping,
-            near_range_mask_m=self.config.near_range_mask_m)
+            near_range_mask_m=self.config.near_range_mask_m,
+            **({"level_offset_db": self.config.detector_input_level_offset_db}
+               if self.config.detector_input_level_offset_db != 0.0 else {}))
         self.detector = detector or make_detector(self.config.detector,
                                                   **self.config.detector_args)
         self.calibrator = calibrator or make_calibrator(self.config.calibration)

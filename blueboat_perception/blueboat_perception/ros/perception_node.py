@@ -54,6 +54,7 @@ from ..core.detectors.yolo import detector_args
 from ..core.image import InputError, SeabedImageInput
 from ..core.join import JoinBuffer, Released
 from ..core.pipeline import Pipeline, PipelineConfig, on_map
+from ..core.preprocess import level_offset_warning
 from ..core.recordlog import RecordLog
 from ..core.records import canonical_json
 from ..core.stats import LatencyStats
@@ -101,7 +102,15 @@ class PerceptionNode(Node):
             footprint_row_step=p["footprint_row_step"],
             detector_input_mapping=p["detector_input_mapping"],
             near_range_mask_m=p["near_range_mask_m"], turn_window_s=p["turn_window_s"],
+            detector_input_level_offset_db=p["detector_input_level_offset_db"],
             detector_args=detector_args(p["detector"], p)))
+        #: provenance warning for a level offset on a run not declared simulated
+        #: (no world_dir, no use_sim_time): simulation-only setting, not refused
+        self.level_offset_warning = level_offset_warning(
+            p["detector_input_level_offset_db"],
+            bool(p["world_dir"]) or bool(self.get_parameter("use_sim_time").value))
+        if self.level_offset_warning:
+            self.get_logger().warning(self.level_offset_warning)
         #: only detections at or above this confidence go on the GCS map
         #: (owner, 2026-10-23); the records keep every detection, same uids
         self.map_min_confidence = float(p["map_min_confidence"])
@@ -150,6 +159,7 @@ class PerceptionNode(Node):
             "data_dir": "", "record_log": True, "join_timeout_s": 5.0,
             "detector": "dummy_center", "preprocess": "fixed_gray",
             "detector_input_mapping": "fixed_gray_v1", "near_range_mask_m": 0.0,
+            "detector_input_level_offset_db": 0.0,
             "turn_window_s": 1.0,
             "label_source": "auto", "label_min_rows": 3, "label_wait_s": 3.0,
             "map_min_confidence": 0.10, **YOLO_PARAMS,
@@ -263,6 +273,8 @@ class PerceptionNode(Node):
             "stream_stats": self.join.streams[rel.stream_id].to_json(),
             "latency_ms": {"join": 1000.0 * (last - rel.first_seen),
                            "pipeline": 1000.0 * (t1 - t0)}}
+        if self.level_offset_warning:
+            record["provenance"]["warnings"] = [self.level_offset_warning]
         shown = on_map(dets, self.map_min_confidence)
         self.pub_det.publish(detections_to_msg(shown, record["time"]["t_max_s"] or 0.0))
         self._count_tiles(record, len(shown), len(dets or []) - len(shown))

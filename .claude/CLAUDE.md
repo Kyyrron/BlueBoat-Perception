@@ -136,6 +136,12 @@ GCS seabed image (raw dB + PNG + metadata) -> join -> preprocess (detector input
   data; no per-image statistics. **`identity`** = the GCS display PNG (baseline; its
   display model drifts within a mission, STUDY §5).
 - `near_range_mask_m` 0.0 (default) or 0.75; boundary column kept.
+- **Declared level offset (2026-11-30)** `level_offset_db` (node `detector_input_level_offset_db`,
+  `--level-offset-db` in the offline CLI, the tile tool and the evaluation): `db + offset` before
+  `fixed_gray`; not a refit (still `fixed_gray_v1`). **Simulated data only** (owner: −2.0; real
+  data 0.0). Stated only when non-zero, so the 0.0 default stays byte-identical. A warning goes
+  into `provenance.warnings` on undeclared data. The evaluation refuses a value other than the
+  model card's unless `--allow-level-mismatch` is given.
 - Turn flags, flags only: per row `turn_radius_m` / `turn_inner_side` / `backscan_from_m`,
   per detection `turn_backscan`; `r* = v/|ω|`, ω averaged over `turn_window_s` (1 s).
 - Dataset mode writes the detector input as the training image; the sidecar declares
@@ -150,6 +156,16 @@ GCS seabed image (raw dB + PNG + metadata) -> join -> preprocess (detector input
   boxes shifted back and merged (`nms` default; `greedy_nmm` = IoS union, max score),
   inclusive integer boxes, 999 cap; the box centre is the georeferenced point. CPU, seed,
   deterministic torch, rounding 1e-3 px / 1e-6.
+- **Label rules for the first training (owner, 2026-11-29/30; off by default)**, in the tile tool
+  and the evaluation alike:
+  - `--min-ground-range-m 5`: drop boxes with `ground_m` < 5, negative included;
+  - `--min-truncated-fraction 0.4 --min-truncated-rows 8`: an edge-cut box needs ≥ 8 rows and
+    ≥ 0.4 × its object's largest box in the same pass (< 10 s apart); with no whole box in the
+    pass, the N rule alone;
+  - `--exclude-pictures CSV` (`dataset,picture,reason`).
+
+  The tile tool drops the label and keeps the tile; the evaluation makes the box an ignore
+  region and skips excluded pictures. DESIGN §7.1.
 - **Tile datasets:** at tile edges keep a clipped label if ≥ 50 % of its highlight is in
   and it is ≥ 4 px wide, else drop the label and keep the tile; faint boxes (< 2 dB) drop
   their tiles; ≤ 10 % empty tiles in train; classes = sorted union of names.
@@ -174,10 +190,14 @@ python3 -m blueboat_perception.cli.offline <session> [--compare <live.jsonl>] \
 ros2 topic echo --once /sss_ai/perception/status std_msgs/msg/String \
     --qos-durability transient_local --qos-reliability reliable
 # tile datasets, training, evaluation (README has the full comparison recipe)
-python3 tools/make_tile_dataset.py <datasets...> --split split.yaml --name tiles128 [--stride 64] [--mode full]
-python3 tools/train_yolo.py --data <root>/data/Tile_data/tiles128/data.yaml --model yolo11s.pt|yolo26s.pt --name NAME
+python3 tools/make_tile_dataset.py <datasets...> --split split.yaml --name tiles128 [--stride 64] [--mode full] \
+    [--level-offset-db -2.0] [--min-ground-range-m 5] [--min-truncated-fraction 0.4 --min-truncated-rows 8] \
+    [--exclude-pictures excluded_pictures.csv]
+# --model yolo11n.pt | yolo11s.pt | yolo26n.pt | yolo26s.pt; the project's choice is yolo26n.pt (DESIGN §15)
+python3 tools/train_yolo.py --data <root>/data/Tile_data/tiles128/data.yaml --model yolo26n.pt --name NAME
 python3 tools/evaluate_detector.py <datasets...> --split split.yaml --on val|test --name NAME \
-    --detector yolo --detector-model <best.pt> [--merge greedy_nmm] [--detector-tiling full]
+    --detector yolo --detector-model <best.pt> [--merge greedy_nmm] [--detector-tiling full] \
+    [--level-offset-db -2.0 (= the model card's)] [the three label rules] [--ground-range-bands 5,8,14,20]
 # reproduce STUDY §5 (read-only) / fit a NEW mapping
 /usr/bin/python3 tools/preprocessing_study.py --out DIR [--only …]
 /usr/bin/python3 tools/fit_detector_input.py --name fixed_gray_v2 --out … <real image folders>

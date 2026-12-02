@@ -308,6 +308,7 @@ between a live record and the offline record of the same saved image.
 | `preprocess` | `fixed_gray` | the detector input: `fixed_gray` (one fixed mapping of the raw dB, decision 6.4) or `identity` (the GCS display PNG, the baseline). `roll_correction` and the deferred options (geometric correction, despeckling, histogram equalisation, Retinex) raise |
 | `detector_input_mapping` | `fixed_gray_v1` | the `fixed_gray` parameter file (packaged `core/data/<name>.json`, or a path) |
 | `near_range_mask_m` | 0.0 | mask the detector input below this slant range; 0.75 = the GCS's live nadir blank (decision 6.5) |
+| `detector_input_level_offset_db` | 0.0 | (2026-11-30, additive) dB added to the raw dB before `fixed_gray` (not a refit; DESIGN §4.3). **Simulated data only**: owner's value −2.0, so a live simulated mission feeds the detector the input it was trained on; real data 0.0. When non-zero it is stated in every record (`processing.preprocess.params.level_offset_db`), and on a run with no `world_dir` and no `use_sim_time` a warning goes into `provenance.warnings`. Launch argument of the same name (empty = 0.0). `identity` refuses a non-zero value |
 | `turn_window_s` | 1.0 | yaw-rate smoothing for the turn flags (decision 6.2) |
 | `calibration` | `identity` | calibrator plug-in |
 | `sigma_h_m`, `sigma_heading_deg`, `sigma_nav_m` | 0.10, 2.0, 1.0 | **assumed** uncertainty parameters (§7) |

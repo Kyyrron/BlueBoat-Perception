@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Train a YOLO detector (YOLO11s / YOLO26s, Ultralytics) on a tile dataset
-(not installed; offline only; needs ``ultralytics`` and ``torch``).
+"""Train a YOLO detector (YOLO11n / YOLO11s / YOLO26n / YOLO26s, Ultralytics) on a
+tile dataset (not installed; offline only; needs ``ultralytics`` and ``torch``).
 
     python3 tools/train_yolo.py --data <root>/data/Tile_data/<tiles>/data.yaml \\
-        --model yolo11s.pt --name yolo11s-tiles128-s0 [--seed 0] [--epochs 150] \\
+        --model yolo26n.pt --name yolo26n-tiles128-s0 [--seed 0] [--epochs 150] \\
         [--batch 32] [--device cpu|0] [--imgsz 256]
 
-``--model`` is the pretrained checkpoint (``yolo11s.pt`` or ``yolo26s.pt``;
-Ultralytics downloads it on first use). ``--data`` is ``data.yaml`` (grey
+``--model`` is the COCO-pretrained checkpoint: ``yolo11n.pt | yolo11s.pt |
+yolo26n.pt | yolo26s.pt`` (Ultralytics downloads it on first use). **The
+project's choice is ``yolo26n.pt``** (owner, 2026-11-30; reasons and sources in
+``docs/DESIGN.md`` §15). ``--data`` is ``data.yaml`` (grey
 copied into 3 channels) or ``data_gray1.yaml`` (single channel; Ultralytics
 8.4 fills the first convolution from the summed pretrained filters). The
 squeeze baseline trains on a ``--mode full`` dataset with ``--imgsz 640``.
@@ -17,7 +19,9 @@ Output, claimed exclusively (``-2`` ... on a clash):
     weights/best.pt, weights/last.pt, args.yaml, results.csv  (Ultralytics)
     model.json   what the detector records and what reproduces the run:
                  family, pretrained checkpoint, dataset (+ manifest SHA-256,
-                 world split), seed, every training argument, augmentation,
+                 world split, label rules), the detector input it was trained
+                 on (``detector_input``: mapping, SHA-256, ``level_offset_db``;
+                 checked by ``evaluate_detector.py``), seed, every training argument, augmentation,
                  library and code versions, best.pt SHA-256, tile-level
                  validation metrics. "Simulated data" is stated.
 
@@ -92,10 +96,28 @@ def versions() -> dict:
     return out
 
 
+def detector_input(man: dict) -> dict:
+    """The detector input the model is trained on, from the tile manifest: its
+    ``detector_input`` (written when the level offset is non-zero), else the
+    sources' mapping with ``level_offset_db`` 0.0 (no offset was applied)."""
+    if man.get("detector_input"):
+        return dict(man["detector_input"])
+    srcs = [((s.get("detector_input") or {}).get("params") or {})
+            for s in man.get("sources") or []]
+    maps = sorted({(p.get("mapping"), p.get("mapping_sha256")) for p in srcs},
+                  key=lambda x: tuple(map(str, x)))
+    return {"mapping": maps[0][0] if len(maps) == 1 else [m for m, _ in maps],
+            "sha256": maps[0][1] if len(maps) == 1 else [h for _, h in maps],
+            "level_offset_db": 0.0,
+            "source": "the tile manifest states no offset: 0.0"}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--data", type=Path, required=True, help="tile dataset data.yaml")
-    ap.add_argument("--model", required=True, help="yolo11s.pt | yolo26s.pt (pretrained)")
+    ap.add_argument("--model", required=True,
+                    help="pretrained checkpoint: yolo11n.pt | yolo11s.pt | yolo26n.pt | "
+                         "yolo26s.pt (project choice: yolo26n.pt)")
     ap.add_argument("--name", required=True)
     ap.add_argument("--data-dir", default="", help="data root (as the node's data_dir)")
     ap.add_argument("--imgsz", type=int, default=256)
@@ -152,6 +174,7 @@ def main(argv=None) -> int:
                         "classes": man.get("classes"),
                         "splits": man.get("splits"), "rules": man.get("rules"),
                         "channels": 1 if "channels: 1" in data.read_text() else 3},
+            "detector_input": detector_input(man),
             "seed": a.seed, "train_args": train_args, "augmentation": aug,
             "versions": versions(), "code": code_version(),
             "weights": {"best": "weights/best.pt",

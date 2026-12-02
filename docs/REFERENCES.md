@@ -311,6 +311,8 @@ behaviour, cited for what the code does, not as research evidence.
 | Training tips page: "about 0-10 % background images to help reduce FPs"; "All instances of all classes in all images must be labeled. Partial labeling will not work." | `--empty-fraction 0.10`; the tension with (i) noted in DESIGN §7.1 |
 | `coco8-grayscale.yaml`: `channels: 1`; `detect/train.py`: the model is built with the dataset's channels; `tasks.py` `load`: a first convolution with another input-channel count is "filled from the source filters, summed for a single-channel model" | `data_gray1.yaml`; the 1- vs 3-channel arm |
 | `models/yolo26`: detection models `yolo26n…x.pt` at 640; prediction "default[s] to the one-to-many head", which "requir[es] NMS post-processing"; one-to-one (NMS-free) with `nms=False`; YOLO26s 48.6 mAP50-95 (COCO). `models/yolo11`: YOLO11s 640, 47.0 mAP50-95, 9.4 M parameters | adapter (in-tile NMS for both families); README |
+| Re-read 2026-11-30, `models/yolo26`: "**STAL** (Small-Target-Aware Label Assignment) to improve optimization, shift supervision toward the inference-time head, and maintain positive label coverage for small objects"; "Prediction and validation default to the one-to-many head for accuracy. Use `nms=False` for NMS-free inference"; YOLO26n 2.4 M parameters, 5.5 B FLOPs, 40.9 mAP50-95 (COCO, 640). No release date or minimum package version on the page | DESIGN §15 (the YOLO26n choice) |
+| Wheel `ultralytics-8.4.222` (downloaded 2026-11-30, read, not installed): `utils/downloads.py` lists `yolo26{n,s,m,l,x}.pt`; `cfg/default.yaml` `nms:` "None: external NMS (default); True: embed NMS on export; False: NMS-free head if available"; `engine/results.py` `Boxes.xyxy / conf / cls` | adapter unchanged for YOLO26n (it never sets `nms`); DESIGN §15 (the version to install) |
 
 ### S2 — SAHI (software), commit b5a153e
 `github.com/obss/sahi`, `sahi/postprocess/combine.py` (`GreedyNMMPostprocess`,
@@ -338,6 +340,10 @@ behaviour, cited for what the code does, not as research evidence.
 | P8 | `BlueBoat-SSS-Sim/blueboat_sss_sim/docs/sea_state_validation.md` | "Against the real boat" table (field roll/pitch/yaw-rate statistics, ATTITUDE 25 Hz) |
 | P9 | `BlueBoat-SSS-Sim/blueboat_sss_sim/docs/topics.md` | §4 (pwr_results encoding), §5 (ground-truth contacts) |
 | P10 | `SSS-Dataset-Aug-Studio/sss_aug_studio/datasets/yolo.py`, `core/meta.py`; superproject skill `file-interfaces` | dataset layout the Aug Studio reads |
+| P11 | `literature_conclusions.md` (superproject), read 2026-11-30 | §2 (detector choice): Liu, Li, Zhu, Peng, Zhai (2026), *JMSE* 14(6):550, transfer learning the largest lever (YOLO11n mAP50:95 0.674 → 0.731); Liu D., Chen H., Chen J., Ding Y., Zhu J. (2026), *Front. Mar. Sci.* 13:1883695, model size correlates with overfitting, nano models the smallest noisy/clean gap (YOLO26n 2.375 M parameters, mAP50 0.892 / 0.885); "use a nano-scale model *and* COCO-pretrained weights". The two papers were read in full for that document (its `[full]`), **not re-read here**: they are used through P11 only, for the YOLO26n choice (DESIGN §15) |
+| P12 | `SIM_VALIDITY_CONDITIONS.md` (superproject), v1.0 2026-11-18 | §2 (envelope: ground range 5–20 m, also 8–20 m; altitude 4.5–7.0 m), §4 (simulated pictures +1 to +2 dB at 8–20 m) |
+| P13 | `~/ros2_ws/sim_runs/dataset_trial_01/REPORT.md` (session 17, outside every repository), read 2026-11-30 | §5 (excluded pictures: stop-and-go, altitude, interruption), §5.1 (near-range boxes; +4.1 dB at matched grazing angle against Makurazaki at about 9.9 m altitude; 4–7 % of the simulated 8–20 m seabed clipped at 255) |
+| P14 | `~/ros2_ws/sim_runs/sim_acceptance/10_evidence/sim_freeze_decision_2026-11-18.md` | §2.3 (deep water too bright: +6 to +16 dB near 10 m altitude) |
 
 ---
 
