@@ -146,3 +146,32 @@ per-run "Replanner mode" choice in the same launch dialog. Our MCS change (built
 - a "Path source" row can be added beside it the same way without touching it.
 
 The Replanner mode itself is not implemented here, by your order.
+
+## Incoming note from SSS-Dataset-Aug-Studio — the simulator labeller ignores pitch (2026-12-02)
+
+*Written into this file by the owner's order (session 23b). It asks Perception for a decision; no Perception code
+was changed.*
+
+**Fact.** `core/sim_labels.py::ping_object_bins` unpacks the rendered transducer pose as
+`sx, sy, sz, _roll, _pitch, yaw` and places the beam strip (`|along| <= min(3σ, R_max·θ/2)`, at most 8.7 cm) on
+the *unpitched* broadside. The sonar's fan, the echo in the picture and the simulator's contacts follow the pitched
+fan, which meets a flat floor `h·tan(pitch)` further along the track, the same amount at every range.
+
+**Size.** In calm it does not matter (pitch sd 0.10°, under 1 cm). In `field_matched` it does: on one G2 part
+(18 140 pings, 6.0 m altitude) the pitch has an sd of 1.40°, so the strip sits 0.147 m (sd, 8.8 rows) away from
+where the echo is. Re-running the labeller in memory on that part's 216 pictures with the strip moved onto the
+pitched fan gives 233 boxes instead of 209 and 4 % more labelled rows. The doubling of boxes in waves is real (the
+footprint revisits the object); the pitch-blind strip displaces which rows a box covers.
+
+**What the Aug Studio does.** Version 1.0 ports the labeller as it is, pitch-blind strip included, so that an
+augmented dataset carries the labels Perception would write for a real wave run (its foreign test compares the two
+labellers). If Perception changes the strip, the port follows.
+
+**Asked.** Decide whether the strip should use the pitched fan (`l_c + dz·tan(pitch)` instead of `l_c`, with the
+pose's own pitch). If so, wave datasets already labelled (campaign 02's `field_matched` runs) would need
+re-labelling from their bags, and the label source's name should change (`sim_ground_truth/2`), since boxes move.
+
+**Also, on R-3.** The Aug Studio v1.0 reads the raw dB (`raw/<stem>_db.npz`) and writes it back with the detector
+input recomputed by its own port of `fixed_gray`; it no longer inverts any picture. R-3's second option is
+therefore what exists. Its `core/meta.py::AcquisitionMeta` is kept, so `tests/test_dataset.py` still validates the
+sidecar against it.
