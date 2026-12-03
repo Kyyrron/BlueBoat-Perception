@@ -87,6 +87,22 @@ def card_level_offset(card: Optional[Dict[str, Any]]) -> Optional[float]:
     return float(di["level_offset_db"])
 
 
+def level_offset_mismatch(card_level_db: Optional[float], offset_db: float) -> Optional[str]:
+    """The warning for a detector input whose level offset is not the one the model was
+    trained with, else None. ``card_level_db``: the model card's
+    ``detector_input.level_offset_db`` (0.0 for a card that states none), or None when the
+    weights have no card: then there is nothing to compare. The node logs it and writes it
+    into every record's ``provenance.warnings``; nothing is refused."""
+    if card_level_db is None:
+        return None
+    diff = float(offset_db) - float(card_level_db)
+    if abs(diff) <= 1e-6:
+        return None
+    return (f"detector_input_level_offset_db is {float(offset_db):+.1f} dB but the model "
+            f"card states {float(card_level_db):+.1f} dB: the detector sees pictures "
+            f"{diff:+.1f} dB off the ones it was trained on")
+
+
 class UltralyticsRuntime:
     """The default runtime: an Ultralytics ``YOLO`` model (lazy import)."""
 
@@ -173,6 +189,9 @@ class YoloDetector:
         self.device = str(device)
         self.seed = int(seed)
         self.model_path = model_path
+        #: the level offset [dB] the model card states (0.0 for a card that states none);
+        #: None when the weights have no card
+        self.card_level_offset_db: Optional[float] = None
         model_info: Dict[str, Any] = {"file": None, "sha256": None, "card": None}
         if runtime is None:
             if not model_path:
@@ -193,6 +212,8 @@ class YoloDetector:
                                                  "manifest_sha256": ds.get("manifest_sha256")}
                                                 if isinstance(ds, dict) else ds)})}
             level = card_level_offset(card)
+            if card is not None:
+                self.card_level_offset_db = float(level or 0.0)
             if level:                       # stated only when non-zero: old records unchanged
                 model_info["card"]["level_offset_db"] = level
         self.runtime = runtime

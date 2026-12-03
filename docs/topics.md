@@ -282,6 +282,10 @@ between a live record and the offline record of the same saved image.
  "wall_utc": "…"}
 ```
 
+`warnings` (additive 2026-12-03, a list of strings; absent when empty): what the node also
+writes into every record's `provenance.warnings`, today a level offset on undeclared data and a
+level offset that is not the model card's (§6).
+
 ## 6. Node parameters and launch arguments
 
 | Name | Default | Meaning |
@@ -308,7 +312,7 @@ between a live record and the offline record of the same saved image.
 | `preprocess` | `fixed_gray` | the detector input: `fixed_gray` (one fixed mapping of the raw dB, decision 6.4) or `identity` (the GCS display PNG, the baseline). `roll_correction` and the deferred options (geometric correction, despeckling, histogram equalisation, Retinex) raise |
 | `detector_input_mapping` | `fixed_gray_v1` | the `fixed_gray` parameter file (packaged `core/data/<name>.json`, or a path) |
 | `near_range_mask_m` | 0.0 | mask the detector input below this slant range; 0.75 = the GCS's live nadir blank (decision 6.5) |
-| `detector_input_level_offset_db` | 0.0 | (2026-11-30, additive) dB added to the raw dB before `fixed_gray` (not a refit; DESIGN §4.3). **Simulated data only**: owner's value −2.0, so a live simulated mission feeds the detector the input it was trained on; real data 0.0. When non-zero it is stated in every record (`processing.preprocess.params.level_offset_db`), and on a run with no `world_dir` and no `use_sim_time` a warning goes into `provenance.warnings`. Launch argument of the same name (empty = 0.0). `identity` refuses a non-zero value |
+| `detector_input_level_offset_db` | 0.0 | (2026-11-30, additive) dB added to the raw dB before `fixed_gray` (not a refit; DESIGN §4.3). **Simulated data only**: owner's value −2.0, so a live simulated mission feeds the detector the input it was trained on; real data 0.0. When non-zero it is stated in every record (`processing.preprocess.params.level_offset_db`), and on a run with no `world_dir` and no `use_sim_time` a warning goes into `provenance.warnings`. Launch argument of the same name (empty = 0.0). `identity` refuses a non-zero value. **(2026-12-03, additive)** With the `yolo` detector the value is compared with the model card's `detector_input.level_offset_db` (a card that states none: 0.0; no card: no comparison); when they differ the node logs a warning and writes it into `provenance.warnings` of every record and into the status's `warnings` (nothing is refused) |
 | `turn_window_s` | 1.0 | yaw-rate smoothing for the turn flags (decision 6.2) |
 | `calibration` | `identity` | calibrator plug-in |
 | `sigma_h_m`, `sigma_heading_deg`, `sigma_nav_m` | 0.10, 2.0, 1.0 | **assumed** uncertainty parameters (§7) |
@@ -317,6 +321,14 @@ between a live record and the offline record of the same saved image.
 | `label_min_rows` | 3 | a label box needs this many picture rows |
 | `label_wait_s` | 3.0 | a picture waits at most this long for its ground truth before it is written |
 | `topic_image`, `topic_png`, `topic_metadata`, `topic_detections`, `topic_records`, `topic_status` | §1 | topic names |
+
+**Launch arguments** (`perception_launch.py`): `mode`, `dataset_name`, `world_dir`, `data_dir`,
+`use_sim_time`, and, since 2026-12-03, the detector's: `detector`, `detector_model` (`~`
+expanded), `merge`, `detector_device`, `map_min_confidence`, `detector_input_level_offset_db`
+(each passed to the parameter of the same name only when not empty, so a launch without them is
+unchanged) and `python` (the interpreter that runs the node: one that has the detector's
+libraries and sees ROS; empty = the installed script's own). BlueBoat-MCS passes them from its
+`perception` settings.
 
 ## 7. What the metadata does not provide (missing for Belief or labels)
 

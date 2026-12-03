@@ -50,7 +50,7 @@ from .. import __version__
 from ..core.dataroot import data_root, perception_dir, sss_data_dir
 from ..core.dataset import DatasetError, DatasetWriter
 from ..core.detectors.yolo import PARAM_DEFAULTS as YOLO_PARAMS
-from ..core.detectors.yolo import detector_args
+from ..core.detectors.yolo import detector_args, level_offset_mismatch
 from ..core.image import InputError, SeabedImageInput
 from ..core.join import JoinBuffer, Released
 from ..core.pipeline import Pipeline, PipelineConfig, on_map
@@ -111,6 +111,16 @@ class PerceptionNode(Node):
             bool(p["world_dir"]) or bool(self.get_parameter("use_sim_time").value))
         if self.level_offset_warning:
             self.get_logger().warning(self.level_offset_warning)
+        #: provenance warning for a level offset that is not the one the model card states
+        #: (a detector trained on -2.0 dB pictures and fed the 0.0 input): logged, not refused
+        self.level_mismatch_warning = level_offset_mismatch(
+            getattr(self.pipeline.detector, "card_level_offset_db", None),
+            p["detector_input_level_offset_db"])
+        if self.level_mismatch_warning:
+            self.get_logger().warning(self.level_mismatch_warning)
+        #: what every record's ``provenance.warnings`` carries (absent when empty)
+        self.warnings = [w for w in (self.level_offset_warning, self.level_mismatch_warning)
+                         if w]
         #: only detections at or above this confidence go on the GCS map
         #: (owner, 2026-10-23); the records keep every detection, same uids
         self.map_min_confidence = float(p["map_min_confidence"])
@@ -273,8 +283,8 @@ class PerceptionNode(Node):
             "stream_stats": self.join.streams[rel.stream_id].to_json(),
             "latency_ms": {"join": 1000.0 * (last - rel.first_seen),
                            "pipeline": 1000.0 * (t1 - t0)}}
-        if self.level_offset_warning:
-            record["provenance"]["warnings"] = [self.level_offset_warning]
+        if self.warnings:
+            record["provenance"]["warnings"] = list(self.warnings)
         shown = on_map(dets, self.map_min_confidence)
         self.pub_det.publish(detections_to_msg(shown, record["time"]["t_max_s"] or 0.0))
         self._count_tiles(record, len(shown), len(dets or []) - len(shown))
@@ -366,6 +376,8 @@ class PerceptionNode(Node):
                            if self.log else None),
             "wall_utc": _utc_now(),
         }
+        if self.warnings:                      # additive: absent when there is none
+            status["warnings"] = list(self.warnings)
         self.pub_status.publish(String(data=json.dumps(status, sort_keys=True)))
 
     def shutdown(self) -> None:

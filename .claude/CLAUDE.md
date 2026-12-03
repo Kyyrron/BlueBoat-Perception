@@ -82,6 +82,12 @@ GCS seabed image (raw dB + PNG + metadata) -> join -> preprocess (detector input
 - **Started by MCS** (`launch_manager.perception_command`): every real-robot launch
   (`mode:=normal`) and every personalized-world Gazebo launch (Session mode normal /
   dataset, plus `use_sim_time:=true`). Never for the empty world or a bag replay.
+- **A trained detector through the launch file (2026-12-03).** `perception_launch.py` takes
+  `detector`, `detector_model`, `merge`, `detector_device`, `map_min_confidence`,
+  `detector_input_level_offset_db` and `python` (the interpreter that has torch); empty = the
+  config's value, so the default launch is unchanged. MCS passes them from its `perception`
+  settings. The node warns (log, `provenance.warnings`, status `warnings`) when its level offset
+  is not the model card's.
 - **Clock (2026-11-07).** `use_sim_time` (launch argument, default false) puts the dataset
   label wait (`label_wait_s`) on `/clock` and records the ground-truth bag with
   `--use-sim-time`, so a simulation slowed below real time (the ray-cast sonar) labels

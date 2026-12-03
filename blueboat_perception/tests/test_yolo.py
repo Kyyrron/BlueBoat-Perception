@@ -11,7 +11,7 @@ import pytest
 
 from blueboat_perception.core.detectors import make_detector
 from blueboat_perception.core.detectors.yolo import (PARAM_DEFAULTS, YoloDetector,
-                                                     detector_args)
+                                                     detector_args, level_offset_mismatch)
 from blueboat_perception.core.image import SeabedImageInput
 from blueboat_perception.core.pipeline import (MAX_DETECTIONS, Pipeline, PipelineConfig,
                                                on_map, station_uid)
@@ -220,6 +220,37 @@ def test_the_model_file_hash_and_card_are_recorded(tmp_path):
     m = det.params["model"]
     assert m["file"] == "best.pt" and len(m["sha256"]) == 64
     assert m["card"]["family"] == "yolo26s" and "secret" not in m["card"]
+
+
+def _weights_with_card(root, card):
+    w = root / "weights" / "best.pt"
+    w.parent.mkdir(parents=True)
+    w.write_bytes(b"weights")
+    if card is not None:
+        (root / "model.json").write_text(json.dumps(card))
+    return w
+
+
+def test_the_card_level_offset_and_the_mismatch_warning(tmp_path):
+    """A model trained on -2.0 dB pictures and fed the 0.0 input: stated, not refused."""
+    det = YoloDetector(runtime=FakeRuntime(), model_path=str(_weights_with_card(
+        tmp_path / "a", {"name": "x", "detector_input": {"level_offset_db": -2.0}})))
+    assert det.card_level_offset_db == -2.0
+    assert level_offset_mismatch(det.card_level_offset_db, -2.0) is None
+    msg = level_offset_mismatch(det.card_level_offset_db, 0.0)
+    assert msg and "+0.0 dB" in msg and "-2.0 dB" in msg and "+2.0 dB off" in msg
+    # a card that states no offset was trained on the 0.0 input
+    old = YoloDetector(runtime=FakeRuntime(), model_path=str(_weights_with_card(
+        tmp_path / "b", {"name": "y"})))
+    assert old.card_level_offset_db == 0.0
+    assert level_offset_mismatch(old.card_level_offset_db, 0.0) is None
+    assert "-2.0 dB off" in level_offset_mismatch(old.card_level_offset_db, -2.0)
+    # no card (or no weights file at all): nothing to compare
+    bare = YoloDetector(runtime=FakeRuntime(), model_path=str(_weights_with_card(
+        tmp_path / "c", None)))
+    assert bare.card_level_offset_db is None and YoloDetector(
+        runtime=FakeRuntime()).card_level_offset_db is None
+    assert level_offset_mismatch(None, -2.0) is None
 
 
 # ------------------------------------------------------------ real Ultralytics

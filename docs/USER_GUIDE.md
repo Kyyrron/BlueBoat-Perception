@@ -89,7 +89,35 @@ editing it, or override with `-p` on the node).
 | `calibration` | `identity` | Only identity exists today |
 | `record_log` | `true` | Write the live record log |
 
-Switch to YOLO without editing the file:
+Switch to YOLO without editing the file, through the launch file (since 2026-12-03):
+
+```bash
+ros2 launch blueboat_perception perception_launch.py world_dir:=<world> use_sim_time:=true \
+    detector:=yolo detector_model:=<best.pt> merge:=greedy_nmm detector_device:=cuda:0 \
+    map_min_confidence:=0.25 detector_input_level_offset_db:=-2.0 \
+    python:=<the interpreter that has torch and ultralytics>
+```
+
+| Launch argument | Empty means | Meaning |
+|---|---|---|
+| `detector` | `dummy_center` | `yolo` for a trained model |
+| `detector_model` | none | The weights file (`~` is expanded) |
+| `merge` | `nms` | How the overlapping tiles' boxes are merged: `nms` or `greedy_nmm` |
+| `detector_device` | `cpu` | `cpu` or `cuda:0` |
+| `map_min_confidence` | 0.10 | Score from which a detection is published (the map and Belief); the records keep all |
+| `detector_input_level_offset_db` | 0.0 | The level offset the model was trained with (its card: −2.0 for the simulated-data models); simulated data only |
+| `python` | the installed script's own (`/usr/bin/python3`) | The interpreter that runs the node. It must have torch and ultralytics **and** see ROS (rclpy), numpy and the node's other imports |
+
+Every argument left empty keeps the value of `config/perception.yaml`, so a launch without them
+is the dummy detector as before. The Mission Control Station passes them from its `perception`
+settings (its `docs/03_ros_integration.md`).
+
+**The node warns when its level offset is not the model's.** The model card (`model.json`,
+`detector_input.level_offset_db`; a card that states none means 0.0) is compared with
+`detector_input_level_offset_db` at start. When they differ the node logs a warning and writes it
+into every record (`provenance.warnings`) and into the status (`warnings`); nothing is refused.
+
+Or the node alone:
 
 ```bash
 ros2 run blueboat_perception perception_node --ros-args \

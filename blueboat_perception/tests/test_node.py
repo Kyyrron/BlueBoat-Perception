@@ -99,6 +99,66 @@ def test_one_record_and_one_detection_array_per_image(node_factory, tmp_path):
     assert log.is_file() and len(log.read_text().splitlines()) == 1
 
 
+def test_the_node_warns_when_its_level_offset_is_not_the_model_cards(node_factory, tmp_path,
+                                                                     monkeypatch):
+    """A detector trained on -2.0 dB pictures (its card) and a node left at 0.0: a log
+    line, ``provenance.warnings`` in every record and ``warnings`` in the status."""
+    import blueboat_perception.core.detectors.yolo as Y
+    from test_yolo import FakeRuntime, _weights_with_card
+    monkeypatch.setattr(Y, "UltralyticsRuntime", lambda path, device, seed: FakeRuntime())
+    w = _weights_with_card(tmp_path / "m", {"name": "x",
+                                            "detector_input": {"level_offset_db": -2.0}})
+    yolo = dict(detector="yolo", detector_model=str(w), world_dir="/worlds/a")
+    node, sent = node_factory(**yolo)                       # the config's 0.0
+    assert "-2.0 dB" in node.level_mismatch_warning and node.level_offset_warning is None
+    _feed(node, make_metadata(image_id=0), make_db())
+    rec = json.loads(sent["rec"][0].data)
+    assert rec["provenance"]["warnings"] == [node.level_mismatch_warning]
+    node._publish_status()
+    assert json.loads(sent["status"][-1].data)["warnings"] == [node.level_mismatch_warning]
+    good, sent2 = node_factory(detector_input_level_offset_db=-2.0, **yolo)
+    assert good.level_mismatch_warning is None and good.warnings == []
+    _feed(good, make_metadata(image_id=0), make_db())
+    assert "warnings" not in json.loads(sent2["rec"][0].data)["provenance"]
+    good._publish_status()
+    assert "warnings" not in json.loads(sent2["status"][-1].data)
+    # the dummy detector has no card: nothing to compare
+    dummy, _ = node_factory(detector_input_level_offset_db=-2.0, world_dir="/worlds/a")
+    assert dummy.level_mismatch_warning is None and dummy.warnings == []
+
+
+def test_the_launch_file_takes_the_detector_arguments():
+    """``perception_launch.py``: the detector arguments are declared, empty by default,
+    and only the given ones become node parameters (typed, ``~`` expanded)."""
+    import importlib.util
+    import os
+
+    from conftest import PKG_ROOT
+    spec = importlib.util.spec_from_file_location(
+        "perception_launch", PKG_ROOT / "launch" / "perception_launch.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.detector_params({}) == {}
+    assert mod.detector_params({k: "" for k in mod.DETECTOR_ARGS}) == {}
+    got = mod.detector_params({
+        "detector": "yolo", "detector_model": "~/m/weights/best.pt", "merge": "greedy_nmm",
+        "detector_device": "cuda:0", "map_min_confidence": "0.25",
+        "detector_input_level_offset_db": "-2.0"})
+    assert got == {"detector": "yolo",
+                   "detector_model": os.path.expanduser("~/m/weights/best.pt"),
+                   "merge": "greedy_nmm", "detector_device": "cuda:0",
+                   "map_min_confidence": 0.25, "detector_input_level_offset_db": -2.0}
+    assert mod.detector_params({"detector_input_level_offset_db": "-2.0"}) == {
+        "detector_input_level_offset_db": -2.0}
+    from launch.actions import DeclareLaunchArgument
+    decl = {a.name: a for a in mod.generate_launch_description().entities
+            if isinstance(a, DeclareLaunchArgument)}
+    assert set(mod.DETECTOR_ARGS) | {"python", "mode", "world_dir", "use_sim_time",
+                                     "data_dir", "dataset_name"} <= set(decl)
+    for name in list(mod.DETECTOR_ARGS) + ["python"]:
+        assert [getattr(t, "text", None) for t in decl[name].default_value] == [""], name
+
+
 def test_the_map_shows_only_detections_above_map_min_confidence(node_factory):
     # the dummy scores 0.5: above the default 0.10, below 0.6
     node, sent = node_factory(map_min_confidence=0.6)
