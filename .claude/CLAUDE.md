@@ -209,7 +209,7 @@ python3 tools/evaluate_detector.py <datasets...> --split split.yaml --on val|tes
 /usr/bin/python3 tools/fit_detector_input.py --name fixed_gray_v2 --out … <real image folders>
 ```
 
-## 6. Gates (full: `.claude/gates.md`, moved verbatim 2026-11-18; auto-loaded with the tests by `.claude/rules/gates.md`)
+## 6. Gates (full: `.claude/gates.md`, moved verbatim 2026-11-18; named by `.claude/rules/gates.md` when the tests are touched)
 - Perception pytest (no lint or type checker): 170 pass / 16 skip with the system python and no ROS, corpus,
   torch or sibling repos (2026-11-15); on the laptop with ROS and the corpus 204 pass / 28 skip (222 / 28 after
   session 12's added tests, 2026-11-18). A new session's pictures must stay bit-exact in `test_corpus.py`.
