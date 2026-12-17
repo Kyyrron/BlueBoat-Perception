@@ -44,6 +44,14 @@ which leaves the value of ``config/perception.yaml`` (the dummy detector):
   (rclpy) and the node's other imports.
 """
 
+# ROS isolation (2026-12-11): every process of this launch joins ROS on this PC only,
+# whatever the shell that started it says.
+import os as _os
+
+_os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
+for _var in ("ROS_STATIC_PEERS", "ROS_LOCALHOST_ONLY"):
+    _os.environ.pop(_var, None)
+
 import os
 import time
 from pathlib import Path
